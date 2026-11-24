@@ -1,0 +1,76 @@
+[
+  {
+    "id": "prbr_cell",
+    "level": "PRBR",
+    "start_level": "PRBR",
+    "pad_file": "session.pad",
+    "fast_loading": false,
+    "capture_target": 9600,
+    "capture_vsync": 9602,
+    "capture": "build/n1/prbr_cell/capture_9602.bin",
+    "gs_frame": "build/n1/prbr_cell/frames/frame_008700.png",
+    "shows": "the cell opening, first person, Kim leaning over the player"
+  },
+  {
+    "id": "prbr_corridor",
+    "level": "PRBR",
+    "start_level": "PRBR",
+    "pad_file": "session.pad",
+    "fast_loading": false,
+    "capture_target": 12600,
+    "capture_vsync": 12600,
+    "capture": "build/n1/prbr_corridor/capture_12600.bin",
+    "gs_frame": "build/n1/prbr_corridor/frames/frame_011000.png",
+    "shows": "NOT the corridor: still the cell opening, session.pad does not leave the cell with fast loading off. Needs a pad script that walks out."
+  },
+  {
+    "id": "car2_street",
+    "level": "CAR2",
+    "start_level": "CAR2",
+    "pad_file": "tools/render/levels.pad",
+    "fast_loading": false,
+    "capture_target": 10800,
+    "capture_vsync": 10800,
+    "capture": "build/n1/car2_street/capture_10800.bin",
+    "gs_frame": "build/n1/car2_street/frames/frame_009800.png",
+    "shows": "in the level, after the briefing screen"
+  },
+  {
+    "id": "bio1_interior",
+    "level": "BIO1",
+    "start_level": "BIO1",
+    "pad_file": "tools/render/levels.pad",
+    "fast_loading": false,
+    "capture_target": 10800,
+    "capture_vsync": 10800,
+    "capture": "build/n1/bio1_interior/capture_10800.bin",
+    "gs_frame": "build/n1/bio1_interior/frames/frame_009700.png",
+    "shows": "in the level, after the briefing screen"
+  },
+  {
+    "id": "nfe_menu",
+    "level": "N_FE",
+    "start_level": "",
+    "pad": "70:triangle",
+    "memory_card": "empty: a fresh userdata folder; Triangle answers the create-save prompt with No",
+    "fast_loading": false,
+    "capture_target": 9000,
+    "capture_vsync": 9000,
+    "capture": "build/n1/nfe_menu/capture_9000.bin",
+    "gs_frame": "build/n1/nfe_menu/frames/frame_008700.png",
+    "shows": "the main menu (2D), not the 3D title desk of the N0 capture"
+  },
+  {
+    "id": "nfe_prompt",
+    "level": "N_FE",
+    "start_level": "",
+    "pad_file": "",
+    "memory_card": "empty: a fresh userdata folder",
+    "fast_loading": false,
+    "capture_target": 6000,
+    "capture_vsync": 6000,
+    "capture": "build/n1/nfe_prompt/capture_6000.bin",
+    "gs_frame": "build/n1/nfe_prompt/frames/frame_005800.png",
+    "shows": "the create-save memory card prompt, where the front end waits without input"
+  }
+]

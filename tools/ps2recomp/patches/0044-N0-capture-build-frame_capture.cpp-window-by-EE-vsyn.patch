@@ -1,0 +1,72 @@
+From 775648481277225c3ba6416a436586760d2120c1 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Fri, 6 Nov 2026 23:36:46 +0300
+Subject: [PATCH 44/44] N0 capture: build frame_capture.cpp, window by EE
+ vsync, hook MSCNT kicks
+
+frame_capture.cpp was never in the runtime's source list, the presentation
+serial did not line up with the frame's VU1 and GIF work under the GS worker,
+and sky2 starts most VU1 programs with MSCNT, which had no hook. A PRBR
+capture at vsync 6006 now holds 91 kicks and 232 GIF packets.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ps2xRuntime/CMakeLists.txt            | 1 +
+ ps2xRuntime/src/lib/frame_capture.cpp | 3 ++-
+ ps2xRuntime/src/lib/ps2_runtime.cpp   | 7 ++++++-
+ 3 files changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+index a358917..839f311 100644
+--- a/ps2xRuntime/CMakeLists.txt
++++ b/ps2xRuntime/CMakeLists.txt
+@@ -419,6 +419,7 @@ add_library(ps2_runtime STATIC
+     src/lib/ps2_runtime.cpp
+     src/lib/ps2_save_state.cpp
+     src/lib/host_audio.cpp
++    src/lib/frame_capture.cpp
+     src/lib/host_settings.cpp
+     src/lib/disc_patches.cpp
+     src/lib/settings_menu.cpp
+diff --git a/ps2xRuntime/src/lib/frame_capture.cpp b/ps2xRuntime/src/lib/frame_capture.cpp
+index 4b9c40f..3fb0e98 100644
+--- a/ps2xRuntime/src/lib/frame_capture.cpp
++++ b/ps2xRuntime/src/lib/frame_capture.cpp
+@@ -148,7 +148,8 @@ namespace ps2x::frame_capture
+             }
+             return false;
+         }
+-        return tick != r.vsync;
++        // Two EE vsyncs: one whole game frame at 30 fps, wherever the GS worker runs its share.
++        return tick >= r.vsync + 2u;
+     }
+ 
+     void finish(const uint8_t *localMemory, size_t size)
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 95a5cbb..e20ad4b 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -508,7 +508,9 @@ static Texture2D UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth,
+         return s_shared.id != 0 ? s_shared : tex;
+     }
+ 
+-    if (ps2x::frame_capture::frameBoundary(currentTick))
++    // The EE vsync, not the presentation serial: with the GS worker the serial does not line up
++    // with the frame's VU1 and GIF work.
++    if (ps2x::frame_capture::frameBoundary(rt->eeScheduler().currentVSyncTick()))
+     {
+         std::vector<uint8_t> localMemory;
+         rt->gs().copyLocalMemory(localMemory);
+@@ -887,6 +889,9 @@ bool PS2Runtime::syncCoreSubsystems()
+                                          (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
+     m_memory.setVu1MscntCallback([this](uint32_t top, uint32_t itop)
+                                  {
++                                     // N0: sky2 continues most programs with MSCNT, from the PC the last one stopped at.
++                                     ps2x::frame_capture::vu1Kick(1u, m_vu1.state().pc, m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
++                                                                  m_vu1.state().vf);
+                                      R5900Context *cpuContext = m_gsWorker || !m_eeScheduler ? nullptr : m_eeScheduler->currentContext();
+                                      if (!cpuContext)
+                                      {
+-- 
+2.54.0.windows.1
+

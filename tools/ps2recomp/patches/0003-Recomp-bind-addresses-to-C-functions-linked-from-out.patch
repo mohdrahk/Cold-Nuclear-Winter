@@ -1,0 +1,228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Sat, 24 Oct 2026 16:49:58 +0000
+Subject: [PATCH 3/5] Recomp: bind addresses to C++ functions linked from
+ outside the output
+
+general.extern_stubs takes "name@0xADDRESS" entries. The function at
+ADDRESS becomes a stub that calls name(rdram, ctx, runtime), declared in
+the generated stub header and defined by the project that builds the
+output. An address with no guest function gets a stub entry of its own,
+so it lands in the function table: binding 0 catches calls to address 0.
+---
+ ps2xRecomp/include/ps2recomp/ps2_recompiler.h |  2 +
+ ps2xRecomp/include/ps2recomp/types.h          |  5 ++
+ ps2xRecomp/src/lib/config_manager.cpp         |  6 ++
+ ps2xRecomp/src/lib/ps2_recompiler.cpp         | 83 +++++++++++++++++++
+ 4 files changed, 96 insertions(+)
+
+diff --git a/ps2xRecomp/include/ps2recomp/ps2_recompiler.h b/ps2xRecomp/include/ps2recomp/ps2_recompiler.h
+index dd62275..b4a89b1 100644
+--- a/ps2xRecomp/include/ps2recomp/ps2_recompiler.h
++++ b/ps2xRecomp/include/ps2recomp/ps2_recompiler.h
+@@ -70,6 +70,7 @@ namespace ps2recomp
+         std::unordered_set<std::string> m_stubFunctions;
+         std::unordered_set<uint32_t> m_stubFunctionStarts;
+         std::unordered_map<uint32_t, std::string> m_stubHandlerBindingsByStart;
++        std::map<uint32_t, std::string> m_externStubBindingsByStart;
+         std::unordered_set<uint32_t> m_entryPointHintStarts;
+         std::unordered_set<uint32_t> m_correctnessCriticalFunctionStarts;
+         std::map<uint32_t, std::string> m_generatedStubs;
+@@ -83,6 +84,7 @@ namespace ps2recomp
+         bool isStubFunction(const Function &function) const;
+         bool isCorrectnessCriticalFunction(const Function &function) const;
+         bool hasResolvedStubHandler(const Function &function) const;
++        bool addExternStubFunctions();
+         void collectCorrectnessCriticalFunctionStarts();
+         bool generateFunctionHeader();
+         bool generateStubHeader();
+diff --git a/ps2xRecomp/include/ps2recomp/types.h b/ps2xRecomp/include/ps2recomp/types.h
+index c40e468..9a95ae3 100644
+--- a/ps2xRecomp/include/ps2recomp/types.h
++++ b/ps2xRecomp/include/ps2recomp/types.h
+@@ -194,6 +194,11 @@ namespace ps2recomp
+         std::vector<std::string> skipFunctions;
+         std::unordered_map<uint32_t, std::string> patches;
+         std::vector<std::string> stubImplementations;
++        // "name@0xADDRESS": the function at ADDRESS calls the C++ function
++        // `name`, which the build links in from outside the generated code.
++        // ADDRESS needs no guest code: a stub entry is made for it, so a call
++        // to an address the ELF leaves empty (0, for example) reaches it too.
++        std::vector<std::string> externStubs;
+         std::vector<std::string> entryPointHints;
+         std::unordered_map<uint32_t, uint32_t> mmioByInstructionAddress;
+         std::vector<JumpTable> jumpTables;
+diff --git a/ps2xRecomp/src/lib/config_manager.cpp b/ps2xRecomp/src/lib/config_manager.cpp
+index aa59236..8de6b91 100644
+--- a/ps2xRecomp/src/lib/config_manager.cpp
++++ b/ps2xRecomp/src/lib/config_manager.cpp
+@@ -76,6 +76,11 @@ namespace ps2recomp
+                 config.stubImplementations = toml::find<std::vector<std::string>>(data, "stubs");
+             }
+ 
++            if (general.contains("extern_stubs") && general.at("extern_stubs").is_array())
++            {
++                config.externStubs = toml::find<std::vector<std::string>>(general, "extern_stubs");
++            }
++
+             auto appendEntryPointHints = [&](const toml::value &table, const char *key)
+             {
+                 if (!table.contains(key) || !table.at(key).is_array())
+@@ -301,6 +306,7 @@ namespace ps2recomp
+         general["bind_stubs_by_name"] = config.bindStubsByName;
+         general["skip"] = config.skipFunctions;
+         general["stubs"] = config.stubImplementations;
++        general["extern_stubs"] = config.externStubs;
+         general["entry_points"] = config.entryPointHints;
+         data["general"] = general;
+ 
+diff --git a/ps2xRecomp/src/lib/ps2_recompiler.cpp b/ps2xRecomp/src/lib/ps2_recompiler.cpp
+index ed6b5b7..be50021 100644
+--- a/ps2xRecomp/src/lib/ps2_recompiler.cpp
++++ b/ps2xRecomp/src/lib/ps2_recompiler.cpp
+@@ -849,6 +849,7 @@ namespace ps2recomp
+             m_stubFunctions.clear();
+             m_stubFunctionStarts.clear();
+             m_stubHandlerBindingsByStart.clear();
++            m_externStubBindingsByStart.clear();
+             m_entryPointHintStarts.clear();
+             m_correctnessCriticalFunctionStarts.clear();
+ 
+@@ -891,6 +892,17 @@ namespace ps2recomp
+                     }
+                 }
+             }
++            for (const auto &binding : m_config.externStubs)
++            {
++                const FunctionSelector selector = parseFunctionSelector(binding);
++                if (selector.name.empty() || !selector.start.has_value() ||
++                    sanitizeIdentifierBody(selector.name) != selector.name)
++                {
++                    m_reporter.error("config", "extern_stubs entry must be identifier@0xADDRESS: " + binding);
++                    return false;
++                }
++                m_externStubBindingsByStart[*selector.start] = selector.name;
++            }
+             for (const auto &hint : m_config.entryPointHints)
+             {
+                 const FunctionSelector selector = parseFunctionSelector(hint);
+@@ -918,6 +930,10 @@ namespace ps2recomp
+             m_symbols = m_elfParser->extractSymbols();
+             m_sections = m_elfParser->getSections();
+             m_relocations = m_elfParser->getRelocations();
++            if (!addExternStubFunctions())
++            {
++                return false;
++            }
+             collectCorrectnessCriticalFunctionStarts();
+ 
+             if (m_functions.empty())
+@@ -1259,6 +1275,12 @@ namespace ps2recomp
+                 {
+                     std::string generatedName = m_codeGenerator->getFunctionName(function.start);
+                     std::stringstream stub;
++                    const auto externIt = m_externStubBindingsByStart.find(function.start);
++                    if (function.isStub && externIt != m_externStubBindingsByStart.end())
++                    {
++                        stub << "void " << externIt->second
++                             << "(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime);\n";
++                    }
+                     stub << "void " << generatedName
+                          << "(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {\n";
+                     stub << "#ifdef _DEBUG\n";
+@@ -1271,6 +1293,10 @@ namespace ps2recomp
+                     {
+                         stub << "ps2_stubs::TODO_NAMED(\"" << escapeCStringLiteral(function.name) << "\", rdram, ctx, runtime); ";
+                     }
++                    else if (externIt != m_externStubBindingsByStart.end())
++                    {
++                        stub << externIt->second << "(rdram, ctx, runtime); ";
++                    }
+                     else
+                     {
+                         std::string dispatchName = function.name;
+@@ -1810,6 +1836,14 @@ namespace ps2recomp
+             // ss << "namespace stubs {\n\n";
+ 
+             std::unordered_set<std::string> stubNames;
++            for (const auto &[address, name] : m_externStubBindingsByStart)
++            {
++                (void)address;
++                if (stubNames.insert(name).second)
++                {
++                    ss << "void " << name << "(uint8_t* rdram, R5900Context* ctx, PS2Runtime* runtime);\n";
++                }
++            }
+             for (const auto &function : m_functions)
+             {
+                 if (!function.isStub && !function.isSkipped)
+@@ -2210,6 +2244,48 @@ namespace ps2recomp
+         return true;
+     }
+ 
++    bool PS2Recompiler::addExternStubFunctions()
++    {
++        bool added = false;
++        for (const auto &[address, name] : m_externStubBindingsByStart)
++        {
++            const auto startIt = std::find_if(m_functions.begin(), m_functions.end(),
++                                              [address](const Function &function)
++                                              { return function.start == address; });
++            if (startIt != m_functions.end())
++            {
++                continue;
++            }
++
++            const auto insideIt = std::find_if(m_functions.begin(), m_functions.end(),
++                                               [address](const Function &function)
++                                               { return address > function.start && address < function.end; });
++            if (insideIt != m_functions.end())
++            {
++                std::ostringstream msg;
++                msg << "extern stub " << name << "@0x" << std::hex << address
++                    << " is inside " << insideIt->name << "; bind a function start";
++                m_reporter.error("config", msg.str());
++                return false;
++            }
++
++            Function stubFunction{};
++            stubFunction.name = name;
++            stubFunction.start = address;
++            stubFunction.end = address + 4u;
++            m_functions.push_back(std::move(stubFunction));
++            added = true;
++        }
++
++        if (added)
++        {
++            std::sort(m_functions.begin(), m_functions.end(),
++                      [](const Function &a, const Function &b)
++                      { return a.start < b.start; });
++        }
++        return true;
++    }
++
+     bool PS2Recompiler::shouldSkipFunction(const Function &function) const
+     {
+         if (m_skipFunctionStarts.contains(function.start))
+@@ -2222,6 +2298,11 @@ namespace ps2recomp
+ 
+     bool PS2Recompiler::isStubFunction(const Function &function) const
+     {
++        if (m_externStubBindingsByStart.contains(function.start))
++        {
++            return true;
++        }
++
+         if (m_stubFunctionStarts.contains(function.start))
+         {
+             return true;
+@@ -2261,6 +2342,8 @@ namespace ps2recomp
+ 
+     bool PS2Recompiler::hasResolvedStubHandler(const Function &function) const
+     {
++        if (m_externStubBindingsByStart.contains(function.start))
++            return true;
+         std::string handlerName = function.name;
+         const auto bindingIt = m_stubHandlerBindingsByStart.find(function.start);
+         if (bindingIt != m_stubHandlerBindingsByStart.end() && !bindingIt->second.empty())

@@ -1,0 +1,50 @@
+From faaf1ddf61f2239e2208c7460b09da5eb7152589 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Wed, 4 Nov 2026 17:28:14 +0300
+Subject: [PATCH] IOP: queue-depth and thread-create traces
+
+---
+ ps2xIOP/src/emulator/core/iop_kernel.cpp  | 6 ++++++
+ ps2xIOP/src/emulator/services/iop_rpc.cpp | 8 ++++++--
+ 2 files changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/ps2xIOP/src/emulator/core/iop_kernel.cpp b/ps2xIOP/src/emulator/core/iop_kernel.cpp
+index 20701ec..70c2ceb 100644
+--- a/ps2xIOP/src/emulator/core/iop_kernel.cpp
++++ b/ps2xIOP/src/emulator/core/iop_kernel.cpp
+@@ -243,6 +243,12 @@ namespace ps2x::iop::detail
+                 return true;
+             }
+             const int id = thread.id;
++            if (const char *trace = std::getenv("PS2X_IOP_TRACE_SPU"))
++            {
++                if (trace[0] != '\0' && trace[0] != '0')
++                    std::fprintf(stderr, "[thread] create id %d entry %08x prio %u stack %x\n", id, thread.entry,
++                                 thread.priority, thread.stackSize);
++            }
+             m_threads.emplace(id, std::move(thread));
+             m_threadOrderStale = true;
+             setV0(id);
+diff --git a/ps2xIOP/src/emulator/services/iop_rpc.cpp b/ps2xIOP/src/emulator/services/iop_rpc.cpp
+index 1b3ea59..02dc318 100644
+--- a/ps2xIOP/src/emulator/services/iop_rpc.cpp
++++ b/ps2xIOP/src/emulator/services/iop_rpc.cpp
+@@ -170,9 +170,13 @@ namespace ps2x::iop::detail
+         if (trace && (cid == 0u || packetType == 0x14u))
+         {
+             static unsigned s_delivered = 0u;
++            // RWA (loaded at 0x66000) keeps its SIF command queue count at 0x889c8; it only grows if
++            // the worker thread is not draining it.
++            uint32_t queueCount = 0u;
++            (void)m_memory.readRam(0x889c8u, &queueCount, sizeof(queueCount));
+             if (s_delivered++ < 12u)
+-                std::fprintf(stderr, "[sifcmd] cid %u handler %08x type %02x executed %d\n", cid, handler.function,
+-                             packetType, executed ? 1 : 0);
++                std::fprintf(stderr, "[sifcmd] cid %u handler %08x type %02x executed %d queue %u\n", cid,
++                             handler.function, packetType, executed ? 1 : 0, queueCount);
+         }
+         return true;
+     }
+-- 
+2.54.0.windows.1
+

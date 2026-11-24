@@ -1,0 +1,49 @@
+From e0fea93f29fd7ad003d1bb3e8509afb9cc241db8 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Fri, 6 Nov 2026 10:12:42 +0300
+Subject: [PATCH 36/37] SPU2: revert the Gaussian interpolation, keep the table
+
+---
+ ps2xIOP/src/emulator/core/iop_spu2.cpp | 18 ++++++++++--------
+ 1 file changed, 10 insertions(+), 8 deletions(-)
+
+diff --git a/ps2xIOP/src/emulator/core/iop_spu2.cpp b/ps2xIOP/src/emulator/core/iop_spu2.cpp
+index eee8d5b..ea02377 100644
+--- a/ps2xIOP/src/emulator/core/iop_spu2.cpp
++++ b/ps2xIOP/src/emulator/core/iop_spu2.cpp
+@@ -1,6 +1,5 @@
+ #include "iop_spu2.h"
+ #include "ps2x/state_archive.h"
+-#include "spu2_gauss_table.h"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -683,15 +682,18 @@ namespace ps2x::iop::detail
+                 int32_t sample = 0;
+                 if (heard)
+                 {
+-                    // The PS2's four-tap Gaussian interpolation with the hardware coefficient
+-                    // table (spu2_gauss_table.h, from PCSX2's interpolate_table.h, GPL-3.0+).
++                    // Four-point (Catmull-Rom) interpolation over the current sample and the
++                    // three before it. The hardware Gaussian table is kept in
++                    // spu2_gauss_table.h for a later, verified implementation: the first
++                    // attempt comb-filtered the voices and is reverted here.
+                     const uint32_t current = std::min<uint32_t>(voice.position >> 12u, 27u);
+                     const int16_t *taps = voice.samples.data() + current;
+-                    const uint32_t phase = (voice.position & 0x0FF0u) >> 4u;
+-                    int32_t interpolated = 0;
+-                    for (uint32_t tap = 0u; tap < 4u; ++tap)
+-                        interpolated += (static_cast<int32_t>(kSpu2GaussTable[phase][tap]) * taps[tap]) >> 15;
+-                    sample = clamp16(interpolated);
++                    const float t = static_cast<float>(voice.position & 0xFFFu) * (1.0f / 4096.0f);
++                    const float p0 = taps[0], p1 = taps[1], p2 = taps[2], p3 = taps[3];
++                    const float interpolated =
++                        p1 + 0.5f * t * (p2 - p0 + t * (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3 + t * (3.0f * (p1 - p2) + p3 - p0)));
++                    const double rounded = static_cast<double>(interpolated) + std::copysign(0.5, interpolated);
++                    sample = clamp16(static_cast<int32_t>(rounded));
+                 }
+ 
+                 stepEnvelope(voice);
+-- 
+2.54.0.windows.1
+

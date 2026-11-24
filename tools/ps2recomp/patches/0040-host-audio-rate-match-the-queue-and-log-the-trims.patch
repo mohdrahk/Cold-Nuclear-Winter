@@ -1,0 +1,159 @@
+From e672d0cd2c7088b04d3fc76fbb07703480dc251b Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Fri, 6 Nov 2026 22:56:07 +0300
+Subject: [PATCH] host audio: rate-match the queue and log the trims
+
+---
+ ps2xRuntime/src/lib/host_audio.cpp | 88 ++++++++++++++++++++++++------
+ 1 file changed, 70 insertions(+), 18 deletions(-)
+
+diff --git a/ps2xRuntime/src/lib/host_audio.cpp b/ps2xRuntime/src/lib/host_audio.cpp
+index 05c4ac2..ef3ba96 100644
+--- a/ps2xRuntime/src/lib/host_audio.cpp
++++ b/ps2xRuntime/src/lib/host_audio.cpp
+@@ -33,6 +33,8 @@ namespace
+         std::vector<int16_t> queue; // interleaved frames, those from `head` on not played yet
+         size_t head = 0u;
+         double level = kTargetFrames;  // queue depth, smoothed
++        double position = 0.0;         // fractional read position in the queue, in frames
++        double rate = 1.0;             // gentle playback rate; 1.0 outside the deadband
+         ps2x::TimeStretch stretch;
+         std::vector<int16_t> stretched; // output frames, those from `played` on not played yet
+         size_t played = 0u;
+@@ -46,6 +48,8 @@ namespace
+         uint32_t outWavFrames = 0u;
+         bool streaming = false;
+         ps2x::HostAudioStats stats;
++        uint64_t framesPlayed = 0u; // the audio clock in output frames, for the queue log
++        uint32_t loggedSecond = 0u;
+ #if !defined(PLATFORM_VITA)
+         AudioStream stream{};
+ #endif
+@@ -127,10 +131,29 @@ namespace
+         }
+         drain(state, true);
+         size_t available = state.queue.size() / 2u - state.head;
++        const double seconds = double(state.framesPlayed) / double(kSampleRate);
++        // BDR_AUDIO_QUEUE_LOG=1: one line a second with the queue depth, for the 1b measurement.
++        static const bool queueLog = []
++        {
++            const char *enabled = std::getenv("BDR_AUDIO_QUEUE_LOG");
++            return enabled && *enabled;
++        }();
++        if (queueLog)
++        {
++            const uint32_t second = uint32_t(state.framesPlayed / kSampleRate);
++            if (second != state.loggedSecond)
++            {
++                state.loggedSecond = second;
++                std::fprintf(stderr, "[audio] queue %zu frames at %.1f s\n", available, seconds);
++            }
++        }
+         if (available > kMaxFrames)
+         {
+-            state.stats.droppedFrames += available - size_t(kTargetFrames);
+-            state.head += available - size_t(kTargetFrames);
++            const size_t dropped = available - size_t(kTargetFrames);
++            state.stats.droppedFrames += dropped;
++            std::fprintf(stderr, "[audio] trim at %.3f s: %zu frames dropped, queue was %zu\n", seconds, dropped,
++                         available);
++            state.head += dropped;
+             available = size_t(kTargetFrames);
+             state.level = kTargetFrames;
+         }
+@@ -152,20 +175,39 @@ namespace
+         }
+         if (state.starved)
+             available = 0u;
+-        // The SPU2 produces at 48 kHz in real time (the IOP follows wall time), so the queue
+-        // only carries the VSync burst pattern and a little device drift. Resampling it at a
+-        // tempo re-splices the sound every few milliseconds, and that is what made speech
+-        // sound underwater. Play the frames untouched; a deep queue is trimmed above and a
+-        // starved one is refilled, so real drift is absorbed without touching the samples.
+-        state.stats.rate = 1.0;
+-        const size_t ready = state.stretched.size() / 2u - state.played;
+-        if (ready < frames)
++        // Gentle rate matching: when the queue leaves a deadband around the target, read it a
++        // fraction of a percent off 1.0 so the extra frames drain without a drop. Inside the
++        // deadband the frames are copied untouched, so steady playback stays sample-exact.
++        if (state.starved)
+         {
+-            const size_t copied = std::min<size_t>(frames - ready, available);
+-            const int16_t *from = state.queue.data() + state.head * 2u;
+-            state.stretched.insert(state.stretched.end(), from, from + copied * 2u);
+-            state.head += copied;
+-            state.stretch.reset();
++            state.rate = 1.0;
++        }
++        else
++        {
++            state.level += (double(available) - state.level) * 0.1;
++            const double target = ps2x::hostAudioRateFor(state.level);
++            state.rate += (target - state.rate) * 0.1;
++        }
++        state.stats.rate = state.rate;
++        if (state.stretched.size() / 2u - state.played < frames)
++        {
++            while (state.stretched.size() / 2u - state.played < frames)
++            {
++                const size_t absolute = state.head + size_t(state.position);
++                if (absolute + 1u >= state.queue.size() / 2u)
++                    break;
++                const double fraction = state.position - double(size_t(state.position));
++                const double l = double(state.queue[absolute * 2u]) * (1.0 - fraction) +
++                                 double(state.queue[(absolute + 1u) * 2u]) * fraction;
++                const double r = double(state.queue[absolute * 2u + 1u]) * (1.0 - fraction) +
++                                 double(state.queue[(absolute + 1u) * 2u + 1u]) * fraction;
++                state.stretched.push_back(int16_t(std::lrint(l)));
++                state.stretched.push_back(int16_t(std::lrint(r)));
++                state.position += state.rate;
++                const size_t whole = size_t(state.position);
++                state.head += whole;
++                state.position -= double(whole);
++            }
+         }
+         const int16_t *in = state.stretched.data() + state.played * 2u;
+         const size_t playable = std::min<size_t>(frames, state.stretched.size() / 2u - state.played);
+@@ -228,6 +270,7 @@ namespace
+             state.queue.erase(state.queue.begin(), state.queue.begin() + std::ptrdiff_t(state.head * 2u));
+             state.head = 0u;
+         }
++        state.framesPlayed += frames;
+     }
+ #endif
+ }
+@@ -293,9 +336,14 @@ namespace ps2x
+ 
+     double hostAudioRateFor(double level)
+     {
+-        // Proportional: at full speed the queue sits at the target and plays at tempo 1;
+-        // a producer at 80% settles the queue at 80% of the target and the tempo at 0.8.
+-        return std::clamp(level / kTargetFrames, 0.5, 1.5);
++        // Gentle: at most 1.5 percent, and only outside a 20 percent deadband around the
++        // target, so a steady queue plays at exactly 1.0 and a stream-start burst drains.
++        const double offset = (level - kTargetFrames) / kTargetFrames;
++        constexpr double kDeadband = 0.2;
++        if (std::abs(offset) <= kDeadband)
++            return 1.0;
++        const double excess = offset - std::copysign(kDeadband, offset);
++        return std::clamp(1.0 + excess * 0.5, 0.985, 1.015);
+     }
+ 
+     void pushSpeech(const int16_t *frames, size_t count, int volume)
+@@ -329,9 +377,13 @@ namespace ps2x
+             state.played = 0u;
+             state.stretch.reset();
+             state.level = kTargetFrames;
++            state.position = 0.0;
++            state.rate = 1.0;
+             state.last[0] = state.last[1] = 0;
+             state.emptyFrames = 0u;
+             state.starved = false;
++            state.framesPlayed = 0u;
++            state.loggedSecond = 0u;
+             if (const char *path = std::getenv("BDR_AUDIO_WAV"); path && *path)
+             {
+                 state.wav = std::fopen(path, "wb");
+-- 
+2.54.0.windows.1
+

@@ -1,0 +1,92 @@
+From db34d94b35bbc59934ff8c727d1a4f358cab59c6 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Sat, 7 Nov 2026 09:35:38 +0300
+Subject: [PATCH 46/46] fast loading: do not fast-forward while a movie plays
+
+Bink's movie sound does not reach the SPU2 mix, so fast loading took a
+playing movie for a silent load and ran it too fast. The host marks Bink
+traffic with noteMovieActivity; moviePlaying holds the fast-forward off
+for a second after the last message.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ps2xRuntime/include/runtime/host_audio.h |  5 +++++
+ ps2xRuntime/src/lib/host_audio.cpp       | 25 ++++++++++++++++++++++++
+ ps2xRuntime/src/lib/ps2_runtime.cpp      |  2 +-
+ 3 files changed, 31 insertions(+), 1 deletion(-)
+
+diff --git a/ps2xRuntime/include/runtime/host_audio.h b/ps2xRuntime/include/runtime/host_audio.h
+index a5e12af..41beae4 100644
+--- a/ps2xRuntime/include/runtime/host_audio.h
++++ b/ps2xRuntime/include/runtime/host_audio.h
+@@ -23,6 +23,11 @@ void pushSpeech(const int16_t *frames, size_t count, int volume);
+ void stopSpeech();
+ // True while a speech clip from pushSpeech is still playing.
+ bool speechPlaying();
++// The host calls noteMovieActivity on each message of a movie player that is really playing
++// (Bink's IOP module). moviePlaying is true for one second after the last one: a movie's
++// sound does not reach the SPU2 mix yet, so fast loading must not take its silence for a load.
++void noteMovieActivity();
++bool moviePlaying();
+ // Stops pulling before the source goes away, and closes the WAV file.
+ void stopHostAudio();
+ // Without a device nothing pulls: moves the produced frames to the WAV file, if any.
+diff --git a/ps2xRuntime/src/lib/host_audio.cpp b/ps2xRuntime/src/lib/host_audio.cpp
+index 87b091e..501941d 100644
+--- a/ps2xRuntime/src/lib/host_audio.cpp
++++ b/ps2xRuntime/src/lib/host_audio.cpp
+@@ -2,6 +2,9 @@
+ #include "runtime/host_settings.h"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <climits>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -355,6 +358,28 @@ namespace ps2x
+         clip.volume = std::clamp(volume, 0, 100);
+     }
+ 
++    namespace
++    {
++        std::atomic<int64_t> g_lastMovieActivity{INT64_MIN / 2};
++
++        int64_t nowMilliseconds()
++        {
++            return std::chrono::duration_cast<std::chrono::milliseconds>(
++                       std::chrono::steady_clock::now().time_since_epoch())
++                .count();
++        }
++    }
++
++    void noteMovieActivity()
++    {
++        g_lastMovieActivity.store(nowMilliseconds(), std::memory_order_relaxed);
++    }
++
++    bool moviePlaying()
++    {
++        return nowMilliseconds() - g_lastMovieActivity.load(std::memory_order_relaxed) < 1000;
++    }
++
+     bool speechPlaying()
+     {
+         std::lock_guard<std::mutex> lock(speechClip().mutex);
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index e20ad4b..b8a3fd8 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -2677,7 +2677,7 @@ namespace
+         // The host speech player mixes outside the SPU2; while it plays the game is not loading
+         // (CAR2's level stream played through it and the level ran 20 times too fast).
+         return ps2x::hostSettings().fastLoading && g_fastLoadingIop && g_fastLoadingIop->silentAudioFrames() >= 24000u &&
+-               !ps2x::speechPlaying();
++               !ps2x::speechPlaying() && !ps2x::moviePlaying();
+     }
+ 
+     void enableFastLoading(ps2x::iop::IopSubsystem *iop)
+-- 
+2.54.0.windows.1
+

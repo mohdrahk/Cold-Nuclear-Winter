@@ -1,0 +1,52 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -47,6 +47,7 @@ add_subdirectory(common)
+ 
+ # make pcsx2
+ add_subdirectory(pcsx2)
++add_subdirectory(cw-gs)
+ 
+ if(ENABLE_QT_UI)
+ 	add_subdirectory(pcsx2-qt)
+diff --git a/pcsx2/GS/Renderers/HW/GSTextureReplacements.cpp b/pcsx2/GS/Renderers/HW/GSTextureReplacements.cpp
+--- a/pcsx2/GS/Renderers/HW/GSTextureReplacements.cpp
++++ b/pcsx2/GS/Renderers/HW/GSTextureReplacements.cpp
+@@ -21,6 +21,7 @@
+ #include "VMManager.h"
+ 
+ #include <cinttypes>
++#include <cstdlib>
+ #include <condition_variable>
+ #include <cstring>
+ #include <deque>
+@@ -337,9 +338,19 @@ std::string GSTextureReplacements::GetDumpFilename(const TextureName& name, u32
+ 	return ret;
+ }
+ 
++// Cold Winter port (cw-gs.dll): there is no VM, so no disc serial; the DLL names the game in CWGS_SERIAL.
++static std::string CwSerial()
++{
++	std::string s = VMManager::GetDiscSerial();
++	if (s.empty())
++		if (const char* e = std::getenv("CWGS_SERIAL"))
++			s = e;
++	return s;
++}
++
+ void GSTextureReplacements::Initialize()
+ {
+-	s_current_serial = VMManager::GetDiscSerial();
++	s_current_serial = CwSerial();
+ 
+ 	if (GSConfig.DumpReplaceableTextures || GSConfig.LoadTextureReplacements)
+ 		StartWorkerThread();
+@@ -349,7 +360,7 @@ void GSTextureReplacements::Initialize()
+ 
+ void GSTextureReplacements::GameChanged()
+ {
+-	std::string new_serial = VMManager::GetDiscSerial();
++	std::string new_serial = CwSerial();
+ 	if (s_current_serial == new_serial)
+ 		return;
+ 

@@ -1,0 +1,27 @@
+From 45a9258e75ce409047e6e6c2537b602d2a7192ec Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Wed, 4 Nov 2026 15:02:51 +0300
+Subject: [PATCH] ps2_runtime: pin std::min<uint64_t> for LP64 builds (Linux)
+
+---
+ ps2xRuntime/src/lib/ps2_runtime.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 9556b94..d4e9ea1 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -761,7 +761,9 @@ void PS2Runtime::advanceIopEeCycles(uint64_t eeCycles) noexcept
+         const auto now = std::chrono::steady_clock::now();
+         const uint64_t elapsedNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - s_last).count());
+         s_last = now;
+-        s_allowance = std::min(s_allowance + (std::min<uint64_t>(elapsedNs, 1000000000ull) * kCyclesPerSecond) / 1000000000ull, kMaxCatchUp);
++        // Explicit template argument: on LP64 uint64_t is unsigned long, and the 1000000000ull
++        // division promotes the sum to unsigned long long, which breaks std::min's deduction.
++        s_allowance = std::min<uint64_t>(s_allowance + (std::min<uint64_t>(elapsedNs, 1000000000ull) * kCyclesPerSecond) / 1000000000ull, kMaxCatchUp);
+         eeCycles = s_allowance;
+         s_allowance = 0u;
+     }
+-- 
+2.54.0.windows.1
+

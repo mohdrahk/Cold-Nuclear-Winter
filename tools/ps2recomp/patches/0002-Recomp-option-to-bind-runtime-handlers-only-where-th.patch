@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Sat, 24 Oct 2026 16:48:56 +0000
+Subject: [PATCH 2/5] Recomp: option to bind runtime handlers only where the
+ config says
+
+A function whose name matches a runtime stub handler is stubbed with it,
+even when the game's function has a different signature (a soft-float
+double sin is not the handler's float sinf). general.bind_stubs_by_name =
+false limits handler bindings to the stubs list. The default stays true.
+---
+ ps2xRecomp/include/ps2recomp/types.h  | 3 +++
+ ps2xRecomp/src/lib/config_manager.cpp | 2 ++
+ ps2xRecomp/src/lib/ps2_recompiler.cpp | 2 +-
+ 3 files changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/ps2xRecomp/include/ps2recomp/types.h b/ps2xRecomp/include/ps2recomp/types.h
+index 3908e46..c40e468 100644
+--- a/ps2xRecomp/include/ps2recomp/types.h
++++ b/ps2xRecomp/include/ps2recomp/types.h
+@@ -188,6 +188,9 @@ namespace ps2recomp
+         // resumable entry. A JALR is a call: only its return address needs an
+         // entry, which is always added. false keeps just that one.
+         bool jalrFallbackEntries = true;
++        // A function whose name matches a runtime handler is stubbed with that
++        // handler. false binds only the functions listed in stubs.
++        bool bindStubsByName = true;
+         std::vector<std::string> skipFunctions;
+         std::unordered_map<uint32_t, std::string> patches;
+         std::vector<std::string> stubImplementations;
+diff --git a/ps2xRecomp/src/lib/config_manager.cpp b/ps2xRecomp/src/lib/config_manager.cpp
+index 9dfbbb5..aa59236 100644
+--- a/ps2xRecomp/src/lib/config_manager.cpp
++++ b/ps2xRecomp/src/lib/config_manager.cpp
+@@ -65,6 +65,7 @@ namespace ps2recomp
+             config.patchCop0 = toml::find_or<bool>(general, "patch_cop0", config.patchCop0);
+             config.patchCache = toml::find_or<bool>(general, "patch_cache", config.patchCache);
+             config.jalrFallbackEntries = toml::find_or<bool>(general, "jalr_fallback_entries", config.jalrFallbackEntries);
++            config.bindStubsByName = toml::find_or<bool>(general, "bind_stubs_by_name", config.bindStubsByName);
+ 
+             if (general.contains("stubs") && general.at("stubs").is_array())
+             {
+@@ -297,6 +298,7 @@ namespace ps2recomp
+         general["patch_cop0"] = config.patchCop0;
+         general["patch_cache"] = config.patchCache;
+         general["jalr_fallback_entries"] = config.jalrFallbackEntries;
++        general["bind_stubs_by_name"] = config.bindStubsByName;
+         general["skip"] = config.skipFunctions;
+         general["stubs"] = config.stubImplementations;
+         general["entry_points"] = config.entryPointHints;
+diff --git a/ps2xRecomp/src/lib/ps2_recompiler.cpp b/ps2xRecomp/src/lib/ps2_recompiler.cpp
+index d87ba25..ed6b5b7 100644
+--- a/ps2xRecomp/src/lib/ps2_recompiler.cpp
++++ b/ps2xRecomp/src/lib/ps2_recompiler.cpp
+@@ -2231,7 +2231,7 @@ namespace ps2recomp
+         {
+             return true;
+         }
+-        return ps2_runtime_calls::isStubName(function.name);
++        return m_config.bindStubsByName && ps2_runtime_calls::isStubName(function.name);
+     }
+ 
+     bool PS2Recompiler::IsCorrectnessCriticalFunctionName(const std::string &name)

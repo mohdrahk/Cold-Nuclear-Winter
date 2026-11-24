@@ -1,0 +1,861 @@
+From 4e14fa803aa565739476775636f79362cc949a6a Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Sat, 7 Nov 2026 19:26:54 +0300
+Subject: [PATCH] gs: PCSX2 GS backend on cw-gs.dll (renderer = pcsx2)
+
+A GSRasterBackend that takes the raw GIF stream and hands it to
+PCSX2's hardware GS in cw-gs.dll, loaded at run time. Each GIF path's
+tag state is kept and every call re-emitted as complete tags, since the
+DLL reads packets as standalone. SIGNAL, FINISH and LABEL update CSR.
+The privileged registers go to cwgs_regs() at each Present.
+
+The DLL draws in a child window over the game window, so the present
+loop skips the game picture and hides the child while an overlay is
+open. The backend is installed after InitWindow and falls back to
+paraLLEl-GS when the DLL is missing. CW_GS_RATE=1 prints vsyncs,
+picture swaps and Present time for any backend.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ps2xRuntime/CMakeLists.txt                    |   1 +
+ .../include/runtime/gs/gs_pcsx2_backend.h     |  29 +
+ ps2xRuntime/include/runtime/host_settings.h   |   5 +
+ ps2xRuntime/src/lib/gs/gs_frontend.cpp        |  29 +
+ ps2xRuntime/src/lib/gs/gs_pcsx2_backend.cpp   | 574 ++++++++++++++++++
+ ps2xRuntime/src/lib/ps2_runtime.cpp           |  73 ++-
+ 6 files changed, 708 insertions(+), 3 deletions(-)
+ create mode 100644 ps2xRuntime/include/runtime/gs/gs_pcsx2_backend.h
+ create mode 100644 ps2xRuntime/src/lib/gs/gs_pcsx2_backend.cpp
+
+diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+index 839f311..ba8d57b 100644
+--- a/ps2xRuntime/CMakeLists.txt
++++ b/ps2xRuntime/CMakeLists.txt
+@@ -409,6 +409,7 @@ add_library(ps2_runtime STATIC
+     src/lib/gs/ps2_gs_memory.cpp
+     src/lib/gs/gs_frontend.cpp
+     src/lib/gs/gs_cpu_backend.cpp
++    src/lib/gs/gs_pcsx2_backend.cpp
+     src/lib/ps2_iop_host.cpp
+     src/lib/ps2_memory.cpp
+     src/lib/transfer_buffers.cpp
+diff --git a/ps2xRuntime/include/runtime/gs/gs_pcsx2_backend.h b/ps2xRuntime/include/runtime/gs/gs_pcsx2_backend.h
+new file mode 100644
+index 0000000..8a021ea
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/gs/gs_pcsx2_backend.h
+@@ -0,0 +1,29 @@
++#pragma once
++
++#include "runtime/gs/gs_backend.h"
++
++#include <memory>
++
++struct GSRegisters;
++
++// GS backend on PCSX2's hardware GS, built as cw-gs.dll (src/gs-dll in the Cold Winter repo,
++// modelled on Shadow of Rome Recompiled's sor-gs). The DLL draws with DirectX 11, DirectX 12 or
++// Vulkan into a child window that covers the game's window. Throws when cw-gs.dll is missing
++// or lacks an export; the window itself opens at the first vsync after the game window exists.
++// api: 1 DX11, 2 DX12, 3 Vulkan. scale: internal resolution multiplier, 1 to 4.
++std::unique_ptr<GSRasterBackend> CreatePcsx2GSBackend(GSRegisters &registers, float scale, int api);
++
++namespace ps2x::pcsx2_gs
++{
++    // True while cw-gs.dll's window covers the game's window: the present loop then skips the
++    // game picture (its OpenGL frame is hidden under the child window).
++    bool drawsWindow();
++    // True while the PCSX2 backend is the GS backend, whether or not its window is hidden.
++    bool active();
++    // An overlay drawn by raylib (the F1 settings menu, the host's F10 overlay) opens or closes:
++    // the DLL's window is hidden while any is open, so the overlay shows (over a black picture).
++    constexpr unsigned kSettingsMenu = 1u, kHostOverlay = 2u;
++    void setOverlay(unsigned which, bool open);
++    // Closes cw-gs.dll before the game window goes (the runtime calls it when its loop ends).
++    void shutdown();
++}
+diff --git a/ps2xRuntime/include/runtime/host_settings.h b/ps2xRuntime/include/runtime/host_settings.h
+index b528d5b..b03096d 100644
+--- a/ps2xRuntime/include/runtime/host_settings.h
++++ b/ps2xRuntime/include/runtime/host_settings.h
+@@ -18,6 +18,11 @@ namespace ps2x
+         std::string aspect = "4:3"; // 4:3, 16:9 (in-game widescreen) or stretch
+         bool smoothScaling = true; // bilinear filtering when the image is enlarged
+         int superSampling = 4;     // paraLLEl-GS SSAA: 1, 2, 4, 8 or 16
++        // GS renderer: "parallel" (paraLLEl-GS, Vulkan) or "pcsx2" (PCSX2's GS in cw-gs.dll, falls
++        // back to paraLLEl-GS when the DLL is missing). PS2X_GS_BACKEND=pcsx2|cpu overrides it.
++        std::string renderer = "parallel";
++        std::string pcsx2Api = "dx11"; // dx11, dx12 or vulkan
++        int pcsx2Scale = 2;            // PCSX2 internal resolution, 1 to 4 times the PS2's
+         bool progressiveScan = true; // whole frames instead of interlaced fields (no line combing)
+         bool highResolution = true;  // 2x the PS2 resolution from 4 or 8 samples a pixel, 4x from 16
+         bool fxaa = false;           // FXAA on the frame before it is scaled to the window
+diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+index d482ec7..ffa5eb8 100644
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -5,6 +5,7 @@
+ #include "runtime/ps2_memory.h"
+ #include "runtime/transfer_buffers.h"
+ #include <atomic>
++#include <chrono>
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdio>
+@@ -604,9 +605,37 @@ void GS::latchHostPresentationFrame(const GSPresentationRequest &request)
+         std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+         if (m_backend)
+         {
++            static const bool rate = std::getenv("CW_GS_RATE") != nullptr;
++            const auto t0 = rate ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+             m_backend->Flush();
+             m_backend->Sync(GSSyncReason::Presentation);
+             frame = m_backend->Present(request);
++            if (rate)
++            {
++                // CW_GS_RATE=1: every 5 s, vsyncs and picture swaps (DISPFB1 changes) a second and the
++                // mean time the backend took to present, the same measure for every backend.
++                static auto s_start = t0;
++                static uint64_t s_vsyncs = 0, s_swaps = 0, s_lastFb = ~0ull;
++                static double s_ms = 0.0;
++                const auto t1 = std::chrono::steady_clock::now();
++                s_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
++                ++s_vsyncs;
++                if (request.dispfb1 != s_lastFb)
++                {
++                    ++s_swaps;
++                    s_lastFb = request.dispfb1;
++                }
++                const double secs = std::chrono::duration<double>(t1 - s_start).count();
++                if (secs >= 5.0)
++                {
++                    std::printf("[gs-rate] vsync %llu: %.1f vsyncs/s, %.1f swaps/s, present %.2f ms\n",
++                                (unsigned long long)request.vsyncTick, s_vsyncs / secs, s_swaps / secs, s_ms / double(s_vsyncs));
++                    std::fflush(stdout);
++                    s_start = t1;
++                    s_vsyncs = s_swaps = 0;
++                    s_ms = 0.0;
++                }
++            }
+         }
+     }
+ 
+diff --git a/ps2xRuntime/src/lib/gs/gs_pcsx2_backend.cpp b/ps2xRuntime/src/lib/gs/gs_pcsx2_backend.cpp
+new file mode 100644
+index 0000000..f5337d8
+--- /dev/null
++++ b/ps2xRuntime/src/lib/gs/gs_pcsx2_backend.cpp
+@@ -0,0 +1,574 @@
++// GS backend on PCSX2's hardware GS (cw-gs.dll, src/gs-dll in the Cold Winter repo). The DLL is
++// modelled on Shadow of Rome Recompiled's sor-gs (Korvonordico/shadow-of-rome-recompiled,
++// GPL-3.0); this file follows the shape of that port's gs_pcsx2_mirror.cpp, but as a
++// GSRasterBackend that takes the raw GIF stream (UsesRawCommands), like paraLLEl-GS.
++//
++// cw-gs.dll reads every packet as standalone (its Normalize cuts a tag whose data runs past the
++// packet). Our GIF paths keep their tag state across DMA calls for raw backends, so this backend
++// keeps the state of each path and hands the DLL self-contained tags: a tag continued from the
++// last call goes out as a new tag for the loops (and registers) that are left.
++//
++// What the DLL cannot do: give VRAM or a local-to-host transfer back to the EE. ReadVram,
++// SnapshotVram and ConsumeLocalToHostBytes return zeros and count the calls (logged).
++// SPDX-License-Identifier: GPL-3.0+
++#include "runtime/gs/gs_pcsx2_backend.h"
++#include "runtime/gs/gs_frontend.h"
++#include "runtime/ps2_memory.h"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++#if defined(_WIN32)
++#define WIN32_LEAN_AND_MEAN
++#define NOMINMAX
++#include <windows.h>
++#endif
++
++extern "C" void *GetWindowHandle(void); // raylib: the game window's HWND
++
++namespace
++{
++    std::atomic<bool> g_drawsWindow{false};
++    std::atomic<unsigned> g_hidden{0u}; // overlays open over the picture (bit mask)
++    std::atomic<void *> g_child{nullptr};
++    class Pcsx2Backend;
++    std::atomic<Pcsx2Backend *> g_backend{nullptr};
++
++    uint64_t word(const void *data)
++    {
++        uint64_t value;
++        std::memcpy(&value, data, 8);
++        return value;
++    }
++
++    unsigned bitsPerPixel(unsigned psm)
++    {
++        switch (psm & 63)
++        {
++        case GS_PSM_CT24:
++        case GS_PSM_Z24:
++            return 24;
++        case GS_PSM_CT16:
++        case GS_PSM_CT16S:
++        case GS_PSM_Z16:
++        case GS_PSM_Z16S:
++            return 16;
++        case GS_PSM_T8:
++        case GS_PSM_T8H:
++            return 8;
++        case GS_PSM_T4:
++        case GS_PSM_T4HL:
++        case GS_PSM_T4HH:
++            return 4;
++        default:
++            return 32;
++        }
++    }
++
++    void applyVisibility()
++    {
++#if defined(_WIN32)
++        if (HWND child = static_cast<HWND>(g_child.load()))
++            ShowWindowAsync(child, g_hidden.load() ? SW_HIDE : SW_SHOWNA);
++#endif
++    }
++
++    class Pcsx2Backend final : public GSRasterBackend
++    {
++        using OpenFn = int (*)(void *, float, int);
++        using RegsFn = void *(*)();
++        using GifFn = void (*)(const void *, unsigned int);
++        using VsyncFn = void (*)(unsigned int);
++        using SnapFn = void (*)(const char *);
++        using CloseFn = void (*)();
++
++        OpenFn m_open = nullptr;
++        RegsFn m_regs = nullptr;
++        GifFn m_gif = nullptr;
++        VsyncFn m_vsync = nullptr;
++        SnapFn m_snap = nullptr;
++        CloseFn m_close = nullptr;
++        bool m_opened = false;
++
++        mutable std::recursive_mutex m_mutex;
++        GSRegisters &priv;
++        std::vector<uint8_t> m_out; // self-contained tags for the DLL, one call's worth
++
++        struct PathState
++        {
++            uint64_t lo = 0, hi = 0;
++            uint32_t nloop = 0, loop = 0, reg = 0;
++        };
++        std::array<PathState, 4> m_paths{};
++
++        // Transfer progress, followed as paraLLEl-GS's backend does, for GetTransferSnapshot().
++        uint64_t bitblt = 0, trxreg = 0;
++        GSTransferSnapshot transfer;
++        size_t transferBytes = 0, uploadedBytes = 0;
++
++        // Counters for the report (G1 step 4): does Cold Winter read the GS back?
++        uint64_t m_readbacks = 0, m_readbackBytes = 0, m_vramReads = 0, m_snapshots = 0;
++        uint64_t m_frames = 0, m_continued = 0;
++        uint64_t lastDisplayPosition1 = 0, lastDisplayPosition2 = 0;
++        uint64_t m_lastPmode = ~0ull, m_lastDispfb1 = ~0ull, m_pmodeLogs = 0;
++        std::string m_snapDir;
++        uint64_t m_snapEvery = 0;
++
++        void put64(uint64_t v)
++        {
++            const size_t n = m_out.size();
++            m_out.resize(n + 8);
++            std::memcpy(&m_out[n], &v, 8);
++        }
++
++        void putTag(uint32_t nloop, bool pre, uint32_t prim, uint32_t flg, uint32_t nreg, uint64_t regs)
++        {
++            put64(uint64_t(nloop & 0x7fffu) | (1ull << 15) | (uint64_t(pre) << 46) | (uint64_t(prim & 0x7ffu) << 47) |
++                  (uint64_t(flg & 3u) << 58) | (uint64_t(nreg & 15u) << 60));
++            put64(regs);
++        }
++
++        // count units of `unit` bytes from src, padded to a quadword.
++        void putUnits(const uint8_t *src, size_t count, size_t unit)
++        {
++            const size_t bytes = count * unit;
++            const size_t n = m_out.size();
++            m_out.resize(n + ((bytes + 15) & ~size_t(15)), 0);
++            std::memcpy(&m_out[n], src, bytes);
++        }
++
++        void putAD(uint8_t addr, uint64_t value)
++        {
++            putTag(1, false, 0, 0, 1, 0xe);
++            put64(value);
++            put64(addr);
++        }
++
++        void flushOut()
++        {
++            if (!m_out.empty())
++                m_gif(m_out.data(), unsigned(m_out.size() / 16));
++            m_out.clear();
++        }
++
++        void observeRegister(uint8_t addr, uint64_t value)
++        {
++            switch (addr)
++            {
++            case GS_REG_BITBLTBUF:
++                bitblt = value;
++                break;
++            case GS_REG_TRXREG:
++                trxreg = value;
++                break;
++            case GS_REG_TRXDIR:
++            {
++                transfer = {};
++                transfer.direction = value & 3;
++                transfer.totalPixels = uint32_t(trxreg & 0xfff) * uint32_t((trxreg >> 32) & 0xfff);
++                const unsigned psm = unsigned(bitblt >> (transfer.direction == 1 ? 24 : 56)) & 63;
++                transferBytes = (size_t(transfer.totalPixels) * bitsPerPixel(psm) + 7) / 8;
++                transfer.localToHostPendingBytes = transfer.direction == 1 ? uint32_t(transferBytes) : 0;
++                transfer.copiedPixels = transfer.direction == 2 ? transfer.totalPixels : 0;
++                uploadedBytes = 0;
++                if (transfer.direction == 1)
++                {
++                    ++m_readbacks;
++                    m_readbackBytes += transferBytes;
++                    if (m_readbacks <= 8)
++                        std::fprintf(stderr, "[gs-pcsx2] the game reads the GS back (local to host): bitbltbuf %016llx trxreg %016llx, %zu bytes; cw-gs.dll returns zeros\n",
++                                     (unsigned long long)bitblt, (unsigned long long)trxreg, transferBytes);
++                }
++                break;
++            }
++            case 0x60: // SIGNAL
++            {
++                const auto mask = uint32_t(value >> 32);
++                const auto id = (uint32_t(priv.siglblid) & ~mask) | (uint32_t(value) & mask);
++                priv.siglblid = (priv.siglblid & 0xffffffff00000000ull) | id;
++                priv.csr.fetch_or(1);
++                break;
++            }
++            case 0x61: // FINISH: the DLL draws in order, so everything before it is done for the EE
++                priv.csr.fetch_or(2);
++                break;
++            case 0x62: // LABEL
++            {
++                const auto mask = uint32_t(value >> 32);
++                const auto id = (uint32_t(priv.siglblid >> 32) & ~mask) | (uint32_t(value) & mask);
++                priv.siglblid = (uint64_t(id) << 32) | uint32_t(priv.siglblid);
++                break;
++            }
++            default:
++                break;
++            }
++        }
++
++        void observeImage(size_t bytes)
++        {
++            if (transfer.direction != 0)
++                return;
++            uploadedBytes = std::min(transferBytes, uploadedBytes + bytes);
++            const unsigned bpp = bitsPerPixel(unsigned(bitblt >> 56));
++            transfer.copiedPixels = uint32_t(std::min<size_t>(transfer.totalPixels, uploadedBytes * 8 / bpp));
++            if (const auto width = uint32_t(trxreg & 0xfff))
++            {
++                transfer.x = transfer.copiedPixels % width;
++                transfer.y = transfer.copiedPixels / width;
++            }
++        }
++
++        // Re-emits the data of path `s` in this call as complete tags, and follows the registers
++        // the EE can see (transfers, SIGNAL, FINISH, LABEL).
++        void repack(PathState &s, const uint8_t *data, size_t size)
++        {
++            size_t q = 0;
++            const size_t qwc = size / 16;
++            while (q < qwc)
++            {
++                bool fresh = false;
++                if (s.loop >= s.nloop)
++                {
++                    s.lo = word(data + q * 16);
++                    s.hi = word(data + q * 16 + 8);
++                    s.nloop = uint32_t(s.lo & 0x7fff);
++                    s.loop = s.reg = 0;
++                    ++q;
++                    fresh = true;
++                    if (s.nloop == 0)
++                    {
++                        // No data: the tag still sets PRIM when PRE is on.
++                        if ((s.lo >> 46) & 1)
++                            putAD(GS_REG_PRIM, (s.lo >> 47) & 0x7ff);
++                        continue;
++                    }
++                }
++                const uint32_t flg = uint32_t((s.lo >> 58) & 3);
++                const bool pre = fresh && ((s.lo >> 46) & 1);
++                const uint32_t prim = uint32_t((s.lo >> 47) & 0x7ff);
++                const size_t avail = qwc - q;
++                if (!fresh)
++                    ++m_continued;
++                if (avail == 0)
++                {
++                    if (pre)
++                        putAD(GS_REG_PRIM, prim);
++                    break;
++                }
++                const uint8_t *body = data + q * 16;
++                if (flg >= 2)
++                {
++                    const size_t n = std::min<size_t>(s.nloop - s.loop, avail);
++                    putTag(uint32_t(n), false, 0, 2, 0, 0);
++                    putUnits(body, n, 16);
++                    observeImage(n * 16);
++                    s.loop += uint32_t(n);
++                    q += n;
++                    continue;
++                }
++                const uint32_t nreg = ((s.lo >> 60) & 15) ? uint32_t((s.lo >> 60) & 15) : 16u;
++                const uint64_t regs = s.hi;
++                const size_t unit = flg == 0 ? 16 : 8;
++                const uint64_t left = uint64_t(s.nloop - s.loop) * nreg - s.reg;
++                const uint64_t have = flg == 0 ? avail : avail * 2;
++                uint64_t take = std::min(left, have);
++                const uint8_t *src = body;
++                bool first = true;
++                const auto follow = [&](const uint8_t *p, uint32_t r0, uint32_t count) {
++                    if (flg != 0)
++                        return;
++                    for (uint32_t i = 0; i < count; ++i)
++                        if (((regs >> (((r0 + i) % nreg) * 4)) & 15) == 0xe)
++                            observeRegister(uint8_t(word(p + i * 16 + 8) & 0x7f), word(p + i * 16));
++                };
++                // 1. The rest of a loop begun in the last call.
++                if (s.reg != 0 && take)
++                {
++                    const uint32_t k = uint32_t(std::min<uint64_t>(nreg - s.reg, take));
++                    putTag(1, false, 0, flg, k == 16 ? 0 : k, regs >> (s.reg * 4));
++                    putUnits(src, k, unit);
++                    follow(src, s.reg, k);
++                    src += k * unit;
++                    take -= k;
++                    s.reg += k;
++                    if (s.reg == nreg)
++                    {
++                        s.reg = 0;
++                        ++s.loop;
++                    }
++                    first = false;
++                }
++                // 2. Whole loops.
++                if (s.reg == 0 && take >= nreg)
++                {
++                    const uint32_t f = uint32_t(take / nreg);
++                    putTag(f, pre && first, prim, flg, nreg == 16 ? 0 : nreg, regs);
++                    putUnits(src, size_t(f) * nreg, unit);
++                    for (uint32_t i = 0; i < f; ++i)
++                        follow(src + size_t(i) * nreg * unit, 0, nreg);
++                    src += size_t(f) * nreg * unit;
++                    take -= uint64_t(f) * nreg;
++                    s.loop += f;
++                    first = false;
++                }
++                // 3. A loop the call ends in the middle of.
++                if (take)
++                {
++                    const uint32_t k = uint32_t(take);
++                    putTag(1, pre && first, prim, flg, k, regs);
++                    putUnits(src, k, unit);
++                    follow(src, 0, k);
++                    s.reg = k;
++                    src += size_t(k) * unit;
++                }
++                // Calls start on a quadword, so a REGLIST half quadword left over is the tag's
++                // padding (an odd register count), which is skipped with it.
++                const size_t used = (size_t(src - body) + 15) / 16;
++                q += std::min(used, avail);
++            }
++        }
++
++        static uint64_t withDisplayPosition(uint64_t display, uint64_t &last)
++        {
++            // RenderWare's odd-field DISPLAY has DX = DY = 0 (see gs_parallel_backend.cpp): keep the last position.
++            constexpr uint64_t kPositionMask = 0x7fffffull;
++            if ((display & kPositionMask) != 0ull)
++            {
++                last = display & kPositionMask;
++                return display;
++            }
++            return display | last;
++        }
++
++    public:
++        Pcsx2Backend(GSRegisters &registers, float scale, int api) : priv(registers)
++        {
++#if defined(_WIN32)
++            char exe[MAX_PATH] = {};
++            GetModuleFileNameA(nullptr, exe, MAX_PATH);
++            std::string dir(exe);
++            dir = dir.substr(0, dir.find_last_of("\\/") + 1);
++            HMODULE dll = LoadLibraryA((dir + "cw-gs.dll").c_str());
++            if (!dll)
++                dll = LoadLibraryA("cw-gs.dll");
++            if (!dll)
++                throw std::runtime_error("cw-gs.dll not found (error " + std::to_string(GetLastError()) + ")");
++            m_open = reinterpret_cast<OpenFn>(GetProcAddress(dll, "cwgs_open"));
++            m_regs = reinterpret_cast<RegsFn>(GetProcAddress(dll, "cwgs_regs"));
++            m_gif = reinterpret_cast<GifFn>(GetProcAddress(dll, "cwgs_gif"));
++            m_vsync = reinterpret_cast<VsyncFn>(GetProcAddress(dll, "cwgs_vsync"));
++            m_snap = reinterpret_cast<SnapFn>(GetProcAddress(dll, "cwgs_snapshot"));
++            m_close = reinterpret_cast<CloseFn>(GetProcAddress(dll, "cwgs_close"));
++            if (!m_open || !m_regs || !m_gif || !m_vsync || !m_close)
++                throw std::runtime_error("cw-gs.dll lacks a cwgs_ export");
++            void *window = GetWindowHandle();
++            if (!window)
++                throw std::runtime_error("no game window for cw-gs.dll");
++            if (!m_open(window, std::clamp(scale, 1.0f, 8.0f), api))
++                throw std::runtime_error("cwgs_open failed (set CWGS_LOG=1 for gpu-data\\logs\\cw-gs.log)");
++            m_opened = true;
++            g_backend.store(this);
++            HWND child = FindWindowExW(static_cast<HWND>(window), nullptr, L"CwGSWindow", nullptr);
++            g_child.store(child);
++            applyVisibility();
++            g_drawsWindow.store(true);
++            if (const char *d = std::getenv("CW_GS_SNAP_DIR"))
++                m_snapDir = d;
++            if (const char *e = std::getenv("CW_GS_SNAP_EVERY"))
++                m_snapEvery = std::strtoull(e, nullptr, 10);
++            std::printf("[gs] PCSX2 GS backend (cw-gs.dll, %s, %gx)\n", api == 2 ? "DX12" : api == 3 ? "Vulkan" : "DX11", scale);
++#else
++            (void)scale, (void)api;
++            throw std::runtime_error("cw-gs.dll is Windows only");
++#endif
++        }
++
++        ~Pcsx2Backend() override
++        {
++            close();
++            g_backend.store(nullptr);
++        }
++
++        // Before the game window closes and before std::_Exit: PCSX2's threads must not outlive it.
++        void close()
++        {
++            std::lock_guard<std::recursive_mutex> lock(m_mutex);
++            if (!m_opened)
++                return;
++            m_opened = false;
++            g_drawsWindow.store(false);
++            g_child.store(nullptr);
++            std::fprintf(stderr, "[gs-pcsx2] %llu frames, %llu tags continued across calls; GS reads by the EE: %llu local-to-host transfers (%llu bytes), %llu VRAM reads, %llu VRAM snapshots\n",
++                         (unsigned long long)m_frames, (unsigned long long)m_continued, (unsigned long long)m_readbacks,
++                         (unsigned long long)m_readbackBytes, (unsigned long long)m_vramReads, (unsigned long long)m_snapshots);
++            m_close();
++        }
++
++        bool UsesRawCommands() const override { return true; }
++
++        void Initialize(uint8_t *, uint32_t) override {}
++
++        void Reset() override
++        {
++            std::lock_guard<std::recursive_mutex> lock(m_mutex);
++            m_paths = {};
++            bitblt = trxreg = 0;
++            transferBytes = uploadedBytes = 0;
++            transfer = {};
++        }
++
++        void ProcessGIF(uint32_t path, const uint8_t *data, uint32_t size) override
++        {
++            std::lock_guard<std::recursive_mutex> lock(m_mutex);
++            if (!data || size < 16 || path > 3)
++                return;
++            repack(m_paths[path], data, size & ~15u);
++            flushOut();
++        }
++
++        void WriteRegisterRaw(uint8_t addr, uint64_t value) override
++        {
++            std::lock_guard<std::recursive_mutex> lock(m_mutex);
++            switch (addr) // aliases the runtime stubs use for the privileged display registers
++            {
++            case 0x59: priv.dispfb1 = value; return;
++            case 0x5a: priv.display1 = value; return;
++            case 0x5b: priv.dispfb2 = value; return;
++            case 0x5c: priv.display2 = value; return;
++            case 0x5f: priv.bgcolor = value; return;
++            default: break;
++            }
++            if (addr >= 128)
++                return;
++            observeRegister(addr, value);
++            putAD(addr, value);
++            flushOut();
++        }
++
++        void Submit(const GSPrimitiveBatch &) override { throw std::logic_error("PCSX2 GS received a decoded primitive"); }
++        void LoadClut(const GSTex0Reg &, const GSTexClutReg &) override {}
++        void BeginTransfer(const GSTransferCommand &) override { throw std::logic_error("PCSX2 GS takes transfers as raw registers"); }
++
++        void UploadImage(const uint8_t *data, uint32_t size) override
++        {
++            std::lock_guard<std::recursive_mutex> lock(m_mutex);
++            if (!data || !size || transfer.direction != 0)
++                return;
++            const uint32_t qwc = (size + 15) / 16;
++            putTag(qwc, false, 0, 2, 0, 0);
++            putUnits(data, size, 1);
++            observeImage(size);
++            flushOut();
++        }
++
++        void Flush() override {}
++        void TextureFlush() override { WriteRegisterRaw(GS_REG_TEXFLUSH, 0); }
++        void Sync(GSSyncReason) override {}
++
++        PresentationFrame Present(const GSPresentationRequest &request) override
++        {
++            std::lock_guard<std::recursive_mutex> lock(m_mutex);
++            auto *r = static_cast<uint8_t *>(m_regs());
++            // SMODE1 and SYNCV come from the BIOS (SetGsCrt), which the recompiled game never runs;
++            // without them PCSX2 takes the screen for a VESA mode. NTSC interlaced, as on the PS2.
++            const uint64_t smode1 = priv.smode1 ? priv.smode1 : 0x740834504ull;
++            const uint64_t syncv = priv.syncv ? priv.syncv
++                                              : (1ull | (6ull << 10) | (26ull << 20) | (6ull << 32) | (480ull << 42) | (6ull << 53));
++            const uint64_t v[15] = {request.pmode, smode1, request.smode2, priv.srfsh, priv.synch1, priv.synch2, syncv,
++                                    request.dispfb1, withDisplayPosition(request.display1, lastDisplayPosition1),
++                                    request.dispfb2, withDisplayPosition(request.display2, lastDisplayPosition2),
++                                    priv.extbuf, priv.extdata, priv.extwrite, request.bgcolor};
++            for (int i = 0; i < 15; ++i)
++                std::memcpy(r + i * 0x10, &v[i], 8);
++            const uint64_t csr = priv.csr.load(std::memory_order_relaxed);
++            std::memcpy(r + 0x1000, &csr, 8);
++            std::memcpy(r + 0x1010, &priv.imr, 8);
++            ++m_frames;
++            // CW_GS_SNAP_EVERY=N, CW_GS_SNAP_DIR=dir: a PNG of the PCSX2 picture every N vsyncs, named by vsync.
++            if (m_snap && m_snapEvery && !m_snapDir.empty() && request.vsyncTick % m_snapEvery == 0)
++                m_snap((m_snapDir + "\\pcsx2_v" + std::to_string(request.vsyncTick) + ".png").c_str()); // PCSX2 opens \\?\ paths: no '/'
++            if (request.pmode != m_lastPmode || request.dispfb1 != m_lastDispfb1)
++            {
++                if (m_pmodeLogs++ < 16)
++                    std::fprintf(stderr, "[gs-pcsx2] vsync %llu: pmode %llx dispfb1 %llx display1 %llx dispfb2 %llx display2 %llx\n",
++                                 (unsigned long long)request.vsyncTick, (unsigned long long)request.pmode,
++                                 (unsigned long long)request.dispfb1, (unsigned long long)request.display1,
++                                 (unsigned long long)request.dispfb2, (unsigned long long)request.display2);
++                m_lastPmode = request.pmode;
++                m_lastDispfb1 = request.dispfb1;
++            }
++            m_vsync(unsigned((csr >> 13) & 1));
++            return {}; // the picture is in the DLL's window, not in host memory
++        }
++
++        bool ClearFramebuffer(const GSContext &, uint32_t) override { return false; }
++
++        uint32_t ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) override
++        {
++            std::lock_guard<std::recursive_mutex> lock(m_mutex);
++            if (!dst)
++                return 0;
++            const uint32_t count = std::min(maxBytes, uint32_t(transfer.localToHostPendingBytes));
++            std::memset(dst, 0, count);
++            transfer.localToHostPendingBytes -= count;
++            return count;
++        }
++
++        uint32_t ReadVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) const override
++        {
++            ++const_cast<Pcsx2Backend *>(this)->m_vramReads;
++            return 0;
++        }
++        void WriteVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override {}
++        void SnapshotVram(std::vector<uint8_t> &out) const override
++        {
++            ++const_cast<Pcsx2Backend *>(this)->m_snapshots;
++            out.assign(4u * 1024u * 1024u, 0);
++        }
++        GSTransferSnapshot GetTransferSnapshot() const override
++        {
++            std::lock_guard<std::recursive_mutex> lock(m_mutex);
++            return transfer;
++        }
++    };
++}
++
++std::unique_ptr<GSRasterBackend> CreatePcsx2GSBackend(GSRegisters &registers, float scale, int api)
++{
++    return std::make_unique<Pcsx2Backend>(registers, scale, api);
++}
++
++namespace ps2x::pcsx2_gs
++{
++    void shutdown()
++    {
++        if (Pcsx2Backend *backend = g_backend.load())
++            backend->close();
++    }
++
++    bool drawsWindow()
++    {
++        return g_drawsWindow.load(std::memory_order_relaxed) && g_hidden.load(std::memory_order_relaxed) == 0u;
++    }
++
++    bool active()
++    {
++        return g_drawsWindow.load(std::memory_order_relaxed);
++    }
++
++    void setOverlay(unsigned which, bool open)
++    {
++        const unsigned before = open ? g_hidden.fetch_or(which) : g_hidden.fetch_and(~which);
++        const unsigned after = open ? (before | which) : (before & ~which);
++        if ((before == 0u) != (after == 0u))
++            applyVisibility();
++    }
++}
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index b8a3fd8..b40c1f4 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -9,6 +9,7 @@
+ #ifdef PS2X_GS_PARALLEL
+ #include "runtime/gs/gs_parallel_backend.h"
+ #endif
++#include "runtime/gs/gs_pcsx2_backend.h"
+ #include "runtime/ee_scheduler.h"
+ #include "runtime/gs_worker.h"
+ #include "runtime/ps2_wait_stats.h"
+@@ -820,6 +821,48 @@ bool PS2Runtime::isIopMemoryRange(uint32_t address, size_t size) const
+     return m_iopSubsystem && m_iopSubsystem->isMemoryRange(address, size);
+ }
+ 
++// renderer = "pcsx2" in the settings, or PS2X_GS_BACKEND=pcsx2 (which counts over them).
++static bool wantsPcsx2GS()
++{
++    if (const char *requested = std::getenv("PS2X_GS_BACKEND"); requested && *requested)
++        return std::string(requested) == "pcsx2";
++    return ps2x::hostSettings().renderer == "pcsx2";
++}
++
++// After InitWindow: PCSX2's GS in cw-gs.dll draws inside the game window; if it cannot, one log
++// line and paraLLEl-GS as usual.
++static void installPcsx2GSBackend(GS &gs, PS2Memory &memory, bool gsThread)
++{
++    const ps2x::HostSettings &settings = ps2x::hostSettings();
++    const int api = settings.pcsx2Api == "dx12" ? 2 : settings.pcsx2Api == "vulkan" ? 3 : 1;
++    try
++    {
++        gs.setRasterBackend(CreatePcsx2GSBackend(memory.gs(), static_cast<float>(settings.pcsx2Scale), api));
++    }
++    catch (const std::exception &error)
++    {
++        std::cerr << "[gs] PCSX2 GS unavailable (" << error.what() << "), using paraLLEl-GS" << std::endl;
++#ifdef PS2X_GS_PARALLEL
++        try
++        {
++            const char *asyncSetting = std::getenv("BDR_GS_ASYNC");
++            std::unique_ptr<GSRasterBackend> backend = CreateParallelGSBackend(memory.gs());
++            if (gsThread && !(asyncSetting && *asyncSetting == '0'))
++                backend = CreateAsyncGSBackend(std::move(backend));
++            gs.setRasterBackend(std::move(backend));
++            std::cout << "[gs] paraLLEl-GS backend (Vulkan)" << std::endl;
++        }
++        catch (const std::exception &parallelError)
++        {
++            std::cerr << "[gs] paraLLEl-GS unavailable, using the CPU rasterizer: " << parallelError.what() << std::endl;
++        }
++#else
++        (void)gsThread;
++#endif
++    }
++    memory.setGifPathsKeepTagState(gs.usesRawCommands());
++}
++
+ bool PS2Runtime::syncCoreSubsystems()
+ {
+     uint8_t *const rdram = m_memory.getRDRAM();
+@@ -837,8 +880,9 @@ bool PS2Runtime::syncCoreSubsystems()
+     m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
+ #ifdef PS2X_GS_PARALLEL
+     // PS2X_GS_BACKEND=cpu keeps the CPU rasterizer; without a usable Vulkan
+-    // device the CPU rasterizer stays in place too.
+-    if (const char *requested = std::getenv("PS2X_GS_BACKEND"); !requested || std::string(requested) != "cpu")
++    // device the CPU rasterizer stays in place too. The PCSX2 GS needs the game window, so it
++    // is installed after InitWindow (installPcsx2GSBackend), with paraLLEl-GS as its fallback.
++    if (const char *requested = std::getenv("PS2X_GS_BACKEND"); (!requested || std::string(requested) != "cpu") && !wantsPcsx2GS())
+     {
+         try
+         {
+@@ -950,6 +994,8 @@ bool PS2Runtime::initialize(const char *title)
+         SetExitKey(KEY_NULL); // Escape is the game's back button; quitting asks first
+         if (settings.fullscreen)
+             ToggleBorderlessWindowed();
++        if (const char *requested = std::getenv("PS2X_GS_BACKEND"); wantsPcsx2GS() && !(requested && std::string(requested) == "cpu"))
++            installPcsx2GSBackend(m_gs, m_memory, m_gsThreadEnabled);
+         if (!settings.gamepadMappings.empty())
+         {
+             if (char *mappings = LoadFileText(settings.gamepadMappings.c_str()))
+@@ -3102,10 +3148,16 @@ PS2Runtime::RunResult PS2Runtime::run(const RunOptions &options)
+         // F1: the settings menu, which pauses the game and is drawn at about 60 Hz.
+         ps2x::updateSettingsMenu();
+         const bool menu = ps2x::settingsMenuOpen();
++        // PCSX2's GS draws in a child window over this one: hidden while the menu is open, and
++        // with nothing of the game's to draw here, the window is drawn at about 60 Hz so the
++        // F10 overlay (drawn by the debug UI hook) sees its key.
++        const bool pcsx2 = ps2x::pcsx2_gs::active();
++        if (pcsx2)
++            ps2x::pcsx2_gs::setOverlay(ps2x::pcsx2_gs::kSettingsMenu, menu);
+         const uint64_t serial = gsWorkerActive() ? m_gs.presentationSerial() : m_eeScheduler->currentVSyncTick();
+         const auto now = std::chrono::steady_clock::now();
+         resized = resized || IsWindowResized();
+-        if (serial == drawnSerial && !resized && now - lastDraw < std::chrono::milliseconds(menu ? 16 : 100))
++        if (serial == drawnSerial && !resized && now - lastDraw < std::chrono::milliseconds(menu || pcsx2 ? 16 : 100))
+         {
+             PollInputEvents();
+             ps2x::shared_frames::releaseDrawn(); // the backend may need a slot before the next frame
+@@ -3139,6 +3191,19 @@ PS2Runtime::RunResult PS2Runtime::run(const RunOptions &options)
+         drawnSerial = serial;
+         lastDraw = now;
+         resized = false;
++        if (pcsx2)
++        {
++            if (newFrame && !gsWorkerActive())
++                m_gs.latchHostPresentationFrame(); // the vsync reaches cw-gs.dll through Present
++            BeginDrawing();
++            ClearBackground(BLACK);
++            ps2x::drawSettingsOverlay(framesShown);
++            if (m_debugUiInitialized && m_debugUiDrawCallback)
++                m_debugUiDrawCallback(*this, m_debugUiUserData);
++            EndDrawing();
++        }
++        else
++        {
+         const Texture2D shown = UploadFrame(frameTex, this, shownWidth, shownHeight);
+         const uint32_t presentWidth = shownWidth;
+         const uint32_t presentHeight = shownHeight;
+@@ -3191,6 +3256,7 @@ PS2Runtime::RunResult PS2Runtime::run(const RunOptions &options)
+         if (ps2x::hostSettings().vsync)
+             ps2x::waitForComposition();
+         }
++        }
+ 
+         if (IsKeyPressed(KEY_F11) || (IsKeyPressed(KEY_ENTER) && (IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT))))
+         {
+@@ -3255,6 +3321,7 @@ PS2Runtime::RunResult PS2Runtime::run(const RunOptions &options)
+         m_debugUiInitialized = false;
+     }
+     ps2x::shared_frames::stopWindow();
++    ps2x::pcsx2_gs::shutdown();
+     UnloadTexture(frameTex);
+     CloseWindow();
+ 
+-- 
+2.54.0.windows.1
+

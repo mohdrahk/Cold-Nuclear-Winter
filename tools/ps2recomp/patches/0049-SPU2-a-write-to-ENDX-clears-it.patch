@@ -1,0 +1,43 @@
+From c3fadda285f49a9b82109723858ae88715f7b070 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Fri, 13 Nov 2026 23:40:57 +0300
+Subject: [PATCH] SPU2: a write to ENDX clears it
+
+The end flags stayed set until the next key on. RenderWare Audio reads
+them every tick to learn that a stream voice finished a buffer, then
+writes the register to clear them (sceSdSetSwitch 0x1700). With the
+flags stuck, every tick counted as a finished buffer: the play index
+caught the write index, the stream flipped between playing and starved
+every tick, and it reached its end marker after about 1.5 s.
+
+A write to either half now clears that half, as PCSX2's REG_S_ENDX does.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ ps2xIOP/src/emulator/core/iop_spu2.cpp | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/ps2xIOP/src/emulator/core/iop_spu2.cpp b/ps2xIOP/src/emulator/core/iop_spu2.cpp
+index d4b986e..e167555 100644
+--- a/ps2xIOP/src/emulator/core/iop_spu2.cpp
++++ b/ps2xIOP/src/emulator/core/iop_spu2.cpp
+@@ -366,6 +366,16 @@ namespace ps2x::iop::detail
+                 if ((value & (1u << bit)) != 0u)
+                     keyOff(core, 16 + bit);
+             break;
++        // Any write to ENDX clears the half written (PCSX2's REG_S_ENDX). RenderWare Audio
++        // reads the end flags of a stream's voices every tick and writes the register to
++        // clear them (sceSdSetSwitch 0x1700); flags that stay set make every tick look like
++        // a finished buffer, so the stream starves, stutters and ends early.
++        case RegEndx:
++            state.endx &= 0xFF0000u;
++            break;
++        case RegEndx + 2u:
++            state.endx &= 0xFFFFu;
++            break;
+         case RegAdmas:
+             // AutoDMA control and status: bit 0 enables core 0's input ring, bit 1 core 1's.
+             state.autoDmaCtrl = value;
+-- 
+2.54.0.windows.1
+

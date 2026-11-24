@@ -1,0 +1,35 @@
+From 1721cc6a1ee78af2c9a4dc1ff7d52c5f4db0224a Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Mon, 2 Nov 2026 20:45:09 +0300
+Subject: [PATCH] GS: sceGsSetDefDispEnv fills SMODE2 from the sceGsResetGraph
+ mode
+
+sceGsPutDispEnv writes the environment's SMODE2 to the register, and it stayed
+0, which turned interlacing off.
+---
+ ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp
+index 1588ba8..f264d5b 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp
+@@ -1039,6 +1039,15 @@ namespace ps2_stubs
+         uint64_t display = makeHardwareDisplay(dx, dy, w, h);
+ 
+         writeGsDispEnv(rdram, envAddr, display, dispfb);
++        // As libgraph does: the interlace mode from sceGsResetGraph. sceGsPutDispEnv
++        // writes this field to SMODE2, so leaving it 0 turned interlacing off, and
++        // a 448 line buffer then showed its top half on paraLLEl-GS.
++        if (uint8_t *env = getMemPtr(rdram, envAddr))
++        {
++            const uint64_t smode2 = (static_cast<uint64_t>(g_gparam.interlace & 0x1u) << 0) |
++                                    (static_cast<uint64_t>(g_gparam.ffmode & 0x1u) << 1);
++            std::memcpy(env + offsetof(GsDispEnvMem, smode2), &smode2, sizeof(smode2));
++        }
+         setReturnS32(ctx, 0);
+     }
+ 
+-- 
+2.54.0.windows.1
+

@@ -1,0 +1,34 @@
+From f15c06274292b2ea4872d6bbede61c80a6e24b40 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Wed, 4 Nov 2026 20:49:31 +0300
+Subject: [PATCH] SPU2: opt-in reverb-area IRQ experiment for stalled cutscenes
+
+---
+ ps2xIOP/src/emulator/core/iop_spu2.cpp | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/ps2xIOP/src/emulator/core/iop_spu2.cpp b/ps2xIOP/src/emulator/core/iop_spu2.cpp
+index 94fbdc8..491faa9 100644
+--- a/ps2xIOP/src/emulator/core/iop_spu2.cpp
++++ b/ps2xIOP/src/emulator/core/iop_spu2.cpp
+@@ -810,6 +810,17 @@ namespace ps2x::iop::detail
+                 output[0] = outLeft;
+                 output[1] = outRight;
+             }
++            {
++                // Experiment: games can set IRQA inside the reverb area, which the mixer never
++                // touches, so the IRQ never fires. CW_SPU_REVERB_IRQ asserts it once per sample.
++                static const bool s_reverbIrq = std::getenv("CW_SPU_REVERB_IRQ") != nullptr;
++                if (s_reverbIrq)
++                {
++                    const uint32_t irqa = state.irqAddress & RamMask;
++                    if (irqa >= 0xE0000u && irqa <= 0xFFFFFu)
++                        assertIrq(core);
++                }
++            }
+             state.outPosition = (position + 1u) & 0x1FFu;
+         }
+ 
+-- 
+2.54.0.windows.1
+

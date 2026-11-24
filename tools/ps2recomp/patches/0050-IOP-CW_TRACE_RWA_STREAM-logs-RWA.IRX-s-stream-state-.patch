@@ -1,0 +1,103 @@
+From 97c81c28c625dbb23c08ab286b531c506625055e Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Fri, 13 Nov 2026 23:58:52 +0300
+Subject: [PATCH] IOP: CW_TRACE_RWA_STREAM logs RWA.IRX's stream state and
+ event writes
+
+Streams are learned at the state machine's entry (module 0x13848). Every
+store that changes a stream's state (+0x58) or event (+0x50) is logged
+with its PC and return address, and once a second each stream's state,
+event, ring indices and flags. The heartbeat also shows when RWA's tick
+stops calling the state machine.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ ps2xIOP/src/emulator/iop_emulator.cpp | 58 +++++++++++++++++++++++++++
+ 1 file changed, 58 insertions(+)
+
+diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
+index 7226518..1a5decf 100644
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -608,6 +608,8 @@ namespace ps2x::iop::detail
+                 return true;
+             if (!tracedPcs.empty())
+                 traceCallsAndReturns(cpu);
++            if (traceRwaStream)
++                traceRwaStreamStep(cpu);
+ 
+             // Import stubs start with jr $ra: other instructions skip the out-of-line decode.
+             const uint32_t instruction = memory.read32(cpu.pc);
+@@ -852,6 +854,58 @@ namespace ps2x::iop::detail
+                          base + kRwaDispatchEntry);
+         }
+ 
++        // CW_TRACE_RWA_STREAM=1: RWA.IRX's stream objects. Streams are learned from the state
++        // machine's entry (module 0x13848, a0 = stream); after that every store to a stream's
++        // state (+0x58) or event (+0x50) that changes the word is logged with its PC, and once
++        // a second each stream's state, event, ring indices and flags.
++        PS2X_IOP_COLD void traceRwaStreamStep(CpuState &cpu)
++        {
++            static constexpr uint32_t kBase = 0x66000u;
++            static constexpr uint32_t kMachine = 0x13848u;
++            if (cpu.pc == kBase + kMachine)
++            {
++                if (memory.read32(cpu.pc) != 0x27BDFFE0u)
++                    return;
++                const uint32_t stream = cpu.gpr[4];
++                if (rwaStreams.insert(stream).second)
++                    std::fprintf(stderr, "[rwa-stream] cyc=%llu stream %06x seen\n", static_cast<unsigned long long>(totalCycles), stream);
++                if (totalCycles - rwaStreamBeat >= 36864000u)
++                {
++                    rwaStreamBeat = totalCycles;
++                    for (const uint32_t item : rwaStreams)
++                        std::fprintf(stderr, "[rwa-stream] cyc=%llu stream %06x state %u event %u n %d write %u play %u end %u starved %u upload %u f130 %u f13c %u f140 %u\n",
++                                     static_cast<unsigned long long>(totalCycles), item, memory.read32(item + 0x58u), memory.read32(item + 0x50u),
++                                     static_cast<int32_t>(memory.read32(item + 0x54u)), memory.read32(item + 0x128u), memory.read32(item + 0x12Cu),
++                                     memory.read32(item + 0x144u), memory.read32(item + 0x134u), memory.read32(item + 0x138u),
++                                     memory.read32(item + 0x130u), memory.read32(item + 0x13Cu), memory.read32(item + 0x140u));
++                }
++                return;
++            }
++            if (rwaStreams.empty())
++                return;
++            const uint32_t instruction = memory.read32(cpu.pc);
++            if ((instruction >> 26u) != 0x2Bu)
++                return;
++            const uint32_t offset = instruction & 0xFFFFu;
++            if (offset != 0x58u && offset != 0x50u && offset != 0x28u && offset != 0x20u)
++                return;
++            const uint32_t address = cpu.gpr[(instruction >> 21u) & 31u] + offset;
++            const uint32_t value = cpu.gpr[(instruction >> 16u) & 31u];
++            for (const uint32_t item : rwaStreams)
++            {
++                if (address != item + 0x58u && address != item + 0x50u)
++                    continue;
++                const uint32_t old = memory.read32(address);
++                if (old != value && rwaStreamLines < 6000u)
++                {
++                    ++rwaStreamLines;
++                    std::fprintf(stderr, "[rwa-stream] cyc=%llu stream %06x %s %u -> %u pc %05x ra %05x\n",
++                                 static_cast<unsigned long long>(totalCycles), item, address == item + 0x58u ? "state" : "event", old, value,
++                                 cpu.pc - kBase, cpu.gpr[31] - kBase);
++                }
++            }
++        }
++
+         PS2X_IOP_COLD void traceCallsAndReturns(CpuState &cpu)
+         {
+             for (auto pending = tracedReturns.begin(); pending != tracedReturns.end(); ++pending)
+@@ -1437,6 +1491,10 @@ namespace ps2x::iop::detail
+             return result;
+         }();
+         uint32_t traceCallCount = 0u;
++        const bool traceRwaStream = std::getenv("CW_TRACE_RWA_STREAM") != nullptr;
++        std::set<uint32_t> rwaStreams;
++        uint64_t rwaStreamBeat = 0u;
++        uint32_t rwaStreamLines = 0u;
+         // BDR_IOP_PROFILE=1: where the IOP spends its instructions (sampled every 64th), in 16-byte buckets.
+         const bool profileIop = []
+         {
+-- 
+2.54.0.windows.1
+

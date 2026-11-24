@@ -1,0 +1,45 @@
+From 4cb2c234b630eaa4817ff7b43d01626b053fa688 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Wed, 4 Nov 2026 16:17:33 +0300
+Subject: [PATCH] IOP: chunk-write trace under PS2X_IOP_TRACE_SPU
+
+---
+ ps2xIOP/src/emulator/core/iop_memory.cpp | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/ps2xIOP/src/emulator/core/iop_memory.cpp b/ps2xIOP/src/emulator/core/iop_memory.cpp
+index dbb9956..90b6904 100644
+--- a/ps2xIOP/src/emulator/core/iop_memory.cpp
++++ b/ps2xIOP/src/emulator/core/iop_memory.cpp
+@@ -2,6 +2,7 @@
+ #include "ps2x/state_archive.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <cstring>
+ 
+ namespace ps2x::iop::detail
+@@ -208,6 +209,20 @@ namespace ps2x::iop::detail
+         {
+             std::memcpy(m_ram.data() + phys, source, size);
+             markOwned(phys, size);
++            if (const char *trace = std::getenv("PS2X_IOP_TRACE_SPU"))
++            {
++                if (trace[0] != '\0' && trace[0] != '0' && phys < 0x8ec00u && phys + size > 0x8e550u)
++                {
++                    static unsigned s_chunk = 0u;
++                    if (s_chunk++ < 8u)
++                    {
++                        const uint8_t *bytes = static_cast<const uint8_t *>(source);
++                        std::fprintf(stderr, "[chunk] writeRam %08x size %zu first %02x %02x %02x %02x\n", phys, size,
++                                     size > 0 ? bytes[0] : 0u, size > 1 ? bytes[1] : 0u,
++                                     size > 2 ? bytes[2] : 0u, size > 3 ? bytes[3] : 0u);
++                    }
++                }
++            }
+         }
+         return true;
+     }
+-- 
+2.54.0.windows.1
+

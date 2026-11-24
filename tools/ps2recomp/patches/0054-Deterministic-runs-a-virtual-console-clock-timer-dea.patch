@@ -1,0 +1,307 @@
+From d5bae4ae624e7fd92baa13a5f489480b5adf3dcc Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Mon, 23 Nov 2026 22:48:17 +0300
+Subject: [PATCH 54/55] Deterministic runs: a virtual console clock, timer
+ deadlines by EE cycles, synced GS worker reads
+
+BDR_DETERMINISTIC=1 already stepped VBlanks, alarms, EE timers and the IOP from the EE's cycle
+count, but two runs of Cold Winter still parted:
+
+- sceCdReadClock (EE stub and IOP import) and memory card dates read the host clock. They now
+  read ps2x::consoleClockJst() (ps2x/deterministic.h): the host time as before, or in
+  deterministic runs 2005-03-15 12:00:00 plus the VBlanks since boot. The scheduler keeps that
+  VBlank count. The BCD time in RAM was the first byte two boots disagreed on.
+- With every EE thread asleep, waitForEvent chose between the next VBlank and the next EE timer
+  interrupt by host deadlines, so a run could skip a TIMER0 interrupt and wake at the VBlank.
+  Deterministic runs compare EE cycles.
+- The GS worker sets the CSR's SIGNAL and FINISH bits and the VIF1 registers on its own thread.
+  In deterministic runs an EE read of the GS privileged registers, the GIF and VIF1 registers or
+  the VIF1 FIFO waits for the worker's queue first.
+
+EeScheduler::eeCycle() reads the cycle count (for the host's per-frame record). The existing
+BDR_DETERMINISTIC tests in the scheduler and advanceIopEeCycles use the shared helper.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ps2xIOP/include/ps2x/deterministic.h          | 40 +++++++++++++++++++
+ ps2xIOP/src/emulator/imports/iop_cdvd.cpp     |  3 +-
+ ps2xRuntime/include/runtime/ee_scheduler.h    |  2 +
+ ps2xRuntime/src/lib/Kernel/EeScheduler.cpp    | 19 +++++----
+ ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp       |  4 +-
+ .../src/lib/Kernel/Stubs/MemoryCard.cpp       | 14 ++++++-
+ ps2xRuntime/src/lib/ps2_memory.cpp            | 23 +++++++++++
+ ps2xRuntime/src/lib/ps2_runtime.cpp           |  8 +---
+ 8 files changed, 94 insertions(+), 19 deletions(-)
+ create mode 100644 ps2xIOP/include/ps2x/deterministic.h
+
+diff --git a/ps2xIOP/include/ps2x/deterministic.h b/ps2xIOP/include/ps2x/deterministic.h
+new file mode 100644
+index 0000000..3283336
+--- /dev/null
++++ b/ps2xIOP/include/ps2x/deterministic.h
+@@ -0,0 +1,40 @@
++#pragma once
++
++// BDR_DETERMINISTIC=1 (a host may set it from its own switch before the runtime starts): time
++// comes from emulated work alone. The scheduler fires VBlanks, alarms and timers on EE cycles
++// without waiting for the host clock, the IOP runs on the cycles the EE charges, and the console
++// clock below reads a fixed date plus the VBlanks run so far. Two runs with the same input then
++// take the same path.
++
++#include <atomic>
++#include <cstdint>
++#include <cstdlib>
++#include <ctime>
++
++namespace ps2x
++{
++    inline bool deterministicTiming() noexcept
++    {
++        static const bool enabled = []
++        {
++            const char *text = std::getenv("BDR_DETERMINISTIC");
++            return text && *text && *text != '0';
++        }();
++        return enabled;
++    }
++
++    // VBlanks since boot, kept by the EE scheduler.
++    inline std::atomic<uint64_t> g_vblanksSinceBoot{0u};
++
++    // The console RTC, which keeps Japan Standard Time, as seconds since 1970 to read with
++    // gmtime: the host's clock, or in deterministic runs 2005-03-15 12:00:00 plus the VBlanks
++    // since boot at 59.94 a second.
++    inline std::time_t consoleClockJst() noexcept
++    {
++        if (!deterministicTiming())
++            return std::time(nullptr) + 9 * 60 * 60;
++        constexpr std::time_t kStart = 1110888000; // 2005-03-15 12:00:00
++        const uint64_t vblanks = g_vblanksSinceBoot.load(std::memory_order_relaxed);
++        return kStart + static_cast<std::time_t>(vblanks * 1001u / 60000u);
++    }
++}
+diff --git a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
+index 159d6f6..7ddbba7 100644
+--- a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
++++ b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
+@@ -1,5 +1,6 @@
+ #include "iop_cdvd.h"
+ #include "ps2x/state_archive.h"
++#include "ps2x/deterministic.h"
+ 
+ #include "../core/iop_cpu.h"
+ #include "../core/iop_kernel.h"
+@@ -376,7 +377,7 @@ namespace ps2x::iop::detail
+             {
+                 return static_cast<uint8_t>(((value / 10) << 4) | (value % 10));
+             };
+-            const std::time_t jst = std::time(nullptr) + 9 * 60 * 60;
++            const std::time_t jst = ps2x::consoleClockJst(); // virtual in deterministic runs
+             std::tm time{};
+ #ifdef _WIN32
+             if (gmtime_s(&time, &jst) != 0)
+diff --git a/ps2xRuntime/include/runtime/ee_scheduler.h b/ps2xRuntime/include/runtime/ee_scheduler.h
+index ec244ca..e3b45c9 100644
+--- a/ps2xRuntime/include/runtime/ee_scheduler.h
++++ b/ps2xRuntime/include/runtime/ee_scheduler.h
+@@ -343,6 +343,8 @@ public:
+     void dispatchIrq(bool dmac, uint32_t cause);
+     void setVSyncFlag(uint32_t flagAddress, uint32_t tickAddress);
+     [[nodiscard]] uint64_t currentVSyncTick() const noexcept;
++    // EE cycles charged since reset: the clock of deterministic runs. Executor thread only.
++    [[nodiscard]] uint64_t eeCycle() const noexcept { return m_eeCycle; }
+     // SetGsCrt selects NTSC (59.94 Hz) or PAL (50 Hz) vertical blanking.
+     void setPalVideoTiming(bool pal) noexcept;
+     [[nodiscard]] bool palVideoTiming() const noexcept;
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index cd60907..454fd93 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -11,6 +11,7 @@
+ #include "runtime/ee_count.h"
+ #include "runtime/vblank_rate.h"
+ #include "runtime/host_sleep.h"
++#include "ps2x/deterministic.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -91,15 +92,7 @@ namespace
+     // BDR_DETERMINISTIC=1: deadlines (VBlank, alarms, timers) fire on EE cycles
+     // alone, without waiting for the host clock. Runs repeat exactly and idle
+     // time is skipped; game speed is no longer tied to real time.
+-    bool deterministicTiming()
+-    {
+-        static const bool enabled = []
+-        {
+-            const char *text = std::getenv("BDR_DETERMINISTIC");
+-            return text && *text && *text != '0';
+-        }();
+-        return enabled;
+-    }
++    using ps2x::deterministicTiming;
+ 
+     // BDR_DISPATCH_HISTORY=1: the last 256 dispatches (thread, pc, sp, ra),
+     // printed when the scheduler reaches a pc with no generated code.
+@@ -2370,6 +2363,7 @@ void EeScheduler::processEvent(const EeEvent &event)
+         break;
+     case EeEventType::VBlankStart:
+         ++m_vsyncTick;
++        ps2x::g_vblanksSinceBoot.store(m_vsyncTick, std::memory_order_relaxed);
+         if (ps2x::hostSettings().keepSpeed != g_countRuns)
+         {
+             g_countRuns = !g_countRuns;
+@@ -2552,7 +2546,12 @@ void EeScheduler::waitForEvent()
+     if (hasTimerDeadline)
+     {
+         const auto timerHostDeadline = std::chrono::steady_clock::now() + eeCyclesToHostDuration(timerCycles);
+-        if (timerHostDeadline < hostDeadline)
++        // Deterministic runs pick the earlier one by EE cycles: the host times say how late the
++        // host is, and a timer interrupt skipped for the VBlank changed the boot's path.
++        const bool timerFirst = deterministicTiming()
++                                    ? m_deadlines.empty() || m_eeCycle + timerCycles < deadlineCycle
++                                    : timerHostDeadline < hostDeadline;
++        if (timerFirst)
+         {
+             deadlineCycle = m_eeCycle + timerCycles;
+             hostDeadline = timerHostDeadline;
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
+index a37f58a..8e83db0 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
+@@ -1,5 +1,6 @@
+ #include "Common.h"
+ #include "ps2x/state_archive.h"
++#include "ps2x/deterministic.h"
+ #include "CD.h"
+ #include "MPEG.h"
+ #include "runtime/ee_scheduler.h"
+@@ -520,7 +521,8 @@ namespace ps2_stubs
+ 
+         // The console RTC keeps Japan Standard Time (UTC+9); libscf converts it
+         // to local time with the timezone offset from the OSD configuration.
+-        std::time_t now = std::time(nullptr) + 9 * 60 * 60;
++        // Deterministic runs read a virtual clock (ps2x/deterministic.h).
++        std::time_t now = ps2x::consoleClockJst();
+         std::tm localTm{};
+ #ifdef _WIN32
+         gmtime_s(&localTm, &now);
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
+index e21f86e..ab610ee 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
+@@ -1,5 +1,6 @@
+ #include "Common.h"
+ #include "ps2x/state_archive.h"
++#include "ps2x/deterministic.h"
+ #include "MemoryCard.h"
+ 
+ namespace ps2_stubs
+@@ -291,7 +292,18 @@ namespace ps2_stubs
+         void writeMcDateTime(SceMcStDateTime &out, std::time_t value)
+         {
+             std::tm tm{};
+-            if (!localtimeSafeMc(&value, &tm))
++            // Deterministic runs: every card date is the virtual console clock, not a host file time.
++            if (ps2x::deterministicTiming())
++            {
++                const std::time_t jst = ps2x::consoleClockJst();
++#ifdef _WIN32
++                if (gmtime_s(&tm, &jst) != 0)
++#else
++                if (!gmtime_r(&jst, &tm))
++#endif
++                    std::memset(&tm, 0, sizeof(tm));
++            }
++            else if (!localtimeSafeMc(&value, &tm))
+             {
+                 std::memset(&out, 0, sizeof(out));
+                 return;
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+index 02381cd..f193dfd 100644
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -5,6 +5,7 @@
+ #include "runtime/transfer_buffers.h"
+ #include "runtime/gs/gs_frontend.h"
+ #include "ps2_log.h"
++#include "ps2x/deterministic.h"
+ #include <atomic>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -800,6 +801,24 @@ uint16_t PS2Memory::read16(uint32_t address)
+     return 0;
+ }
+ 
++namespace
++{
++    // Deterministic runs (V2): the GS worker sets the CSR's SIGNAL and FINISH bits and the VIF1
++    // registers on its own thread, so an EE read of them waits for the queued work and sees the
++    // same value on every run. Other runs read whatever the worker has reached.
++    inline void syncGsWorkerForRead(GsWorker *worker)
++    {
++        if (worker && ps2x::deterministicTiming())
++            worker->sync();
++    }
++
++    constexpr bool gsWorkerRegister(uint32_t physical)
++    {
++        return (physical >= 0x10003000u && physical < 0x10004000u) || // GIF and VIF1 registers
++               (physical >= 0x10005000u && physical < 0x10006000u);   // VIF1 FIFO
++    }
++}
++
+ uint32_t PS2Memory::read32(uint32_t address)
+ {
+     if (address & 3)
+@@ -809,6 +828,7 @@ uint32_t PS2Memory::read32(uint32_t address)
+ 
+     if (isGsPrivReg(address))
+     {
++        syncGsWorkerForRead(m_gsWorker);
+         uint32_t off = address & 7;
+         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
+         if (regOff == kGsCsrRegOffset)
+@@ -861,6 +881,7 @@ uint64_t PS2Memory::read64(uint32_t address)
+ 
+     if (isGsPrivReg(address))
+     {
++        syncGsWorkerForRead(m_gsWorker);
+         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
+         if (regOff == kGsCsrRegOffset)
+         {
+@@ -2687,6 +2708,8 @@ int PS2Memory::pollDmaRegisters()
+ 
+ uint32_t PS2Memory::readIORegister(uint32_t address)
+ {
++    if (isGsPrivReg(address) || gsWorkerRegister(address))
++        syncGsWorkerForRead(m_gsWorker);
+     if (address >= Ps2Ipu::kRegisterBase && address < Ps2Ipu::kRegisterEnd)
+         return m_ipu->read32(address);
+     size_t timerIndex = 0u;
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 86e1026..311db52 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1,4 +1,5 @@
+ #include "ps2_runtime.h"
++#include "ps2x/deterministic.h"
+ #include "ps2_log.h"
+ #include "ps2_stubs.h"
+ #include "ps2_syscalls.h"
+@@ -785,12 +786,7 @@ void PS2Runtime::advanceIopEeCycles(uint64_t eeCycles) noexcept
+     // (Cold Winter: about 6x), a heavy frame less than the clock. The SPU2 plays whatever the
+     // IOP runs, so outside replays (BDR_DETERMINISTIC, on cycles alone) the IOP follows real
+     // time, with up to 250 ms of catching up after a stall.
+-    static const bool deterministic = []
+-    {
+-        const char *text = std::getenv("BDR_DETERMINISTIC");
+-        return text && *text && *text != '0';
+-    }();
+-    if (!deterministic)
++    if (!ps2x::deterministicTiming())
+     {
+         constexpr uint64_t kCyclesPerSecond = 294912000ull;
+         constexpr uint64_t kMaxCatchUp = kCyclesPerSecond / 4u;
+-- 
+2.54.0.windows.1
+

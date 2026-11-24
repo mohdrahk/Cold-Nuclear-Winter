@@ -1,0 +1,132 @@
+From 95835cb6ea123dcd839559f8e6b506a2edfdb616 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Sat, 14 Nov 2026 13:23:25 +0300
+Subject: [PATCH] N1 capture: each VU1 kick records its code memory, TOP, ITOP
+ and VI
+
+File version 2. A kick now carries the 16 KB VU1 code memory and its
+FNV-1a hash, VIF1 TOP and ITOP, the integer registers and whether it was
+an MSCNT. The code is what tells the microcode images apart: every sky2
+image starts at address 0, so the entry PC alone does not. The hook only
+copies while a capture is active.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ ps2xRuntime/include/runtime/frame_capture.h |  9 ++++---
+ ps2xRuntime/src/lib/frame_capture.cpp       | 27 +++++++++++++++++++--
+ ps2xRuntime/src/lib/ps2_runtime.cpp         | 12 ++++++---
+ 3 files changed, 39 insertions(+), 9 deletions(-)
+
+diff --git a/ps2xRuntime/include/runtime/frame_capture.h b/ps2xRuntime/include/runtime/frame_capture.h
+index 21489ae..bb2c0bc 100644
+--- a/ps2xRuntime/include/runtime/frame_capture.h
++++ b/ps2xRuntime/include/runtime/frame_capture.h
+@@ -21,10 +21,13 @@ namespace ps2x::frame_capture
+ 
+     bool active();
+ 
+-    // The VU1 program start (MSCAL): the entry PC, the 16 KB data memory and the
+-    // VF registers.
++    // The VU1 program start (MSCAL or MSCNT): the entry PC, the 16 KB data memory and
++    // the VF registers, and since file version 2 the 16 KB code memory with its
++    // FNV-1a hash (which tells the microcode images apart), VIF1 TOP and ITOP and the
++    // integer registers.
+     void vu1Kick(unsigned unit, uint32_t entryPc, const uint8_t *data, uint32_t size,
+-                 const float vf[32][4]);
++                 const float vf[32][4], const uint8_t *code, uint32_t codeSize,
++                 uint32_t top, uint32_t itop, const int32_t vi[16], bool continued);
+ 
+     // A GIF packet the GS receives; path 1 is the VU1 XGKICK.
+     void xgkick(const uint8_t *data, uint32_t size, uint32_t path);
+diff --git a/ps2xRuntime/src/lib/frame_capture.cpp b/ps2xRuntime/src/lib/frame_capture.cpp
+index 3fb0e98..6acf5b9 100644
+--- a/ps2xRuntime/src/lib/frame_capture.cpp
++++ b/ps2xRuntime/src/lib/frame_capture.cpp
+@@ -43,6 +43,14 @@ namespace ps2x::frame_capture
+             uint32_t packetCount;
+             uint8_t data[0x4000];
+             float vf[32][4];
++            // Version 2.
++            uint32_t top;
++            uint32_t itop;
++            uint32_t continued; // 1 for MSCNT
++            uint32_t reserved;
++            uint64_t codeHash;
++            int32_t vi[16];
++            uint8_t code[0x4000];
+         };
+ 
+         struct FileEvent
+@@ -175,7 +183,7 @@ namespace ps2x::frame_capture
+ 
+         FileHeader header{};
+         std::memcpy(header.magic, "CWN0", 4);
+-        header.version = 1u;
++        header.version = 2u;
+         header.headerSize = static_cast<uint32_t>(sizeof(FileHeader));
+         header.vsync = r.vsync;
+         header.kickCount = static_cast<uint32_t>(r.kicks.size());
+@@ -209,7 +217,8 @@ namespace ps2x::frame_capture
+         r.done = true;
+     }
+ 
+-    void vu1Kick(unsigned unit, uint32_t entryPc, const uint8_t *data, uint32_t size, const float vf[32][4])
++    void vu1Kick(unsigned unit, uint32_t entryPc, const uint8_t *data, uint32_t size, const float vf[32][4],
++                 const uint8_t *code, uint32_t codeSize, uint32_t top, uint32_t itop, const int32_t vi[16], bool continued)
+     {
+         Recorder &r = recorder();
+         std::lock_guard<std::mutex> lock(r.mutex);
+@@ -225,6 +234,20 @@ namespace ps2x::frame_capture
+             std::memcpy(kick.data, data, std::min<size_t>(size, sizeof kick.data));
+         if (vf)
+             std::memcpy(kick.vf, vf, sizeof kick.vf);
++        kick.top = top;
++        kick.itop = itop;
++        kick.continued = continued ? 1u : 0u;
++        if (vi)
++            std::memcpy(kick.vi, vi, sizeof kick.vi);
++        if (code && codeSize > 0u)
++        {
++            const size_t count = std::min<size_t>(codeSize, sizeof kick.code);
++            std::memcpy(kick.code, code, count);
++            uint64_t hash = 1469598103934665603ull;
++            for (size_t i = 0; i < count; ++i)
++                hash = (hash ^ code[i]) * 1099511628211ull;
++            kick.codeHash = hash;
++        }
+         r.kicks.push_back(kick);
+         r.currentKick = r.kicks.size() - 1u;
+     }
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index b8a3fd8..defad41 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -865,8 +865,10 @@ bool PS2Runtime::syncCoreSubsystems()
+     m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
+                                  {
+                                      // N0: every kick, compiled or not, plus its input state.
+-                                     ps2x::frame_capture::vu1Kick(1u, startPC, m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
+-                                                                  m_vu1.state().vf);
++                                     if (ps2x::frame_capture::active())
++                                         ps2x::frame_capture::vu1Kick(1u, startPC, m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
++                                                                      m_vu1.state().vf, m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
++                                                                      top, itop, m_vu1.state().vi, false);
+                                      // shortcut: on the worker thread the EE context is not ours to read; the D/T
+                                      // enables come from the main context copy and the stop bits are not reported.
+                                      R5900Context *cpuContext = m_gsWorker || !m_eeScheduler ? nullptr : m_eeScheduler->currentContext();
+@@ -890,8 +892,10 @@ bool PS2Runtime::syncCoreSubsystems()
+     m_memory.setVu1MscntCallback([this](uint32_t top, uint32_t itop)
+                                  {
+                                      // N0: sky2 continues most programs with MSCNT, from the PC the last one stopped at.
+-                                     ps2x::frame_capture::vu1Kick(1u, m_vu1.state().pc, m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
+-                                                                  m_vu1.state().vf);
++                                     if (ps2x::frame_capture::active())
++                                         ps2x::frame_capture::vu1Kick(1u, m_vu1.state().pc, m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
++                                                                      m_vu1.state().vf, m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
++                                                                      top, itop, m_vu1.state().vi, true);
+                                      R5900Context *cpuContext = m_gsWorker || !m_eeScheduler ? nullptr : m_eeScheduler->currentContext();
+                                      if (!cpuContext)
+                                      {
+-- 
+2.54.0.windows.1
+

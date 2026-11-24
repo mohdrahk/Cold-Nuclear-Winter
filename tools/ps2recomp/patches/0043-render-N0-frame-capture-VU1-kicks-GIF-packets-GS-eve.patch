@@ -1,0 +1,452 @@
+From d4021a8f6b11e691c2ea5c5d8887230aa63fa9c9 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Fri, 6 Nov 2026 23:06:27 +0300
+Subject: [PATCH 43/44] render: N0 frame capture (VU1 kicks, GIF packets, GS
+ events, local memory)
+
+---
+ ps2xRuntime/include/runtime/frame_capture.h  |  34 +++
+ ps2xRuntime/include/runtime/gs/gs_frontend.h |   3 +
+ ps2xRuntime/src/lib/frame_capture.cpp        | 295 +++++++++++++++++++
+ ps2xRuntime/src/lib/gs/gs_frontend.cpp       |  14 +
+ ps2xRuntime/src/lib/ps2_runtime.cpp          |  11 +
+ 5 files changed, 357 insertions(+)
+ create mode 100644 ps2xRuntime/include/runtime/frame_capture.h
+ create mode 100644 ps2xRuntime/src/lib/frame_capture.cpp
+
+diff --git a/ps2xRuntime/include/runtime/frame_capture.h b/ps2xRuntime/include/runtime/frame_capture.h
+new file mode 100644
+index 0000000..21489ae
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/frame_capture.h
+@@ -0,0 +1,34 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++struct GSDebugHistoryEntry;
++
++// N0 capture: one frame of VU1 kicks, XGKICK GIF packets, GS register writes and
++// draws, and the GS local memory, into one binary file with a small index.
++// PS2X_CAPTURE_FRAME=<vsync tick> selects the frame, PS2X_CAPTURE_DIR the output
++// directory. Nothing is recorded while no frame is selected.
++namespace ps2x::frame_capture
++{
++    // Called once per presented frame with the frame's VSync tick. Starts the
++    // selected frame and returns true on the frame after it, when the capture is
++    // complete and finish() must be called with the GS local memory.
++    bool frameBoundary(uint64_t tick);
++
++    // Writes capture_<vsync>.bin; resets the recorder for the next selection.
++    void finish(const uint8_t *localMemory, size_t size);
++
++    bool active();
++
++    // The VU1 program start (MSCAL): the entry PC, the 16 KB data memory and the
++    // VF registers.
++    void vu1Kick(unsigned unit, uint32_t entryPc, const uint8_t *data, uint32_t size,
++                 const float vf[32][4]);
++
++    // A GIF packet the GS receives; path 1 is the VU1 XGKICK.
++    void xgkick(const uint8_t *data, uint32_t size, uint32_t path);
++
++    // A GS debug event, in the order the GS frontend produced it.
++    void gsEvent(const GSDebugHistoryEntry &entry);
++}
+diff --git a/ps2xRuntime/include/runtime/gs/gs_frontend.h b/ps2xRuntime/include/runtime/gs/gs_frontend.h
+index f039f6c..209afd9 100644
+--- a/ps2xRuntime/include/runtime/gs/gs_frontend.h
++++ b/ps2xRuntime/include/runtime/gs/gs_frontend.h
+@@ -154,6 +154,9 @@ public:
+     uint64_t nativeImageUploadCount() const { return m_nativeImageUploadCount; }
+     uint64_t nativePackedGIFPacketCount() const { return m_nativePackedGIFPacketCount; }
+ 
++    // A copy of the GS local memory (4 MB) at the end of a captured frame.
++    void copyLocalMemory(std::vector<uint8_t> &out) const;
++
+     uint32_t consumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes);
+ 
+     void refreshDisplaySnapshot();
+diff --git a/ps2xRuntime/src/lib/frame_capture.cpp b/ps2xRuntime/src/lib/frame_capture.cpp
+new file mode 100644
+index 0000000..4b9c40f
+--- /dev/null
++++ b/ps2xRuntime/src/lib/frame_capture.cpp
+@@ -0,0 +1,295 @@
++#include "runtime/frame_capture.h"
++
++#include "runtime/gs/gs_frontend.h"
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <mutex>
++#include <string>
++#include <vector>
++
++namespace ps2x::frame_capture
++{
++    namespace
++    {
++#pragma pack(push, 1)
++        struct FileHeader
++        {
++            char magic[4];
++            uint32_t version;
++            uint32_t headerSize;
++            uint64_t vsync;
++            uint32_t kickCount;
++            uint32_t eventCount;
++            uint32_t packetCount;
++            uint64_t localMemorySize;
++            uint64_t kickOffset;
++            uint64_t eventOffset;
++            uint64_t packetOffset;
++            uint64_t packetDataOffset;
++            uint64_t localOffset;
++        };
++
++        struct FileKick
++        {
++            uint32_t unit;
++            uint32_t entryPc;
++            uint32_t dataSize;
++            uint32_t packetStart;
++            uint32_t packetCount;
++            uint8_t data[0x4000];
++            float vf[32][4];
++        };
++
++        struct FileEvent
++        {
++            uint32_t kickIndex;
++            uint32_t kind;
++            uint32_t reg;
++            uint32_t vertexCount;
++            uint64_t regValue;
++            uint64_t alpha;
++            uint64_t test;
++            uint32_t primType;
++            uint32_t iip, tme, fge, abe, aa1, fst, ctxt, fix;
++            uint32_t tbp0, tbw, psm, tw, th, tcc, tfx, cbp, cpsm, csm, csa, cld;
++            uint32_t fbp, fbw, fbsm, fbmsk;
++            uint32_t zbp, zpsm, zmask;
++            uint32_t gifSize, gifNloop, gifFlg, gifNreg;
++        };
++
++        struct FilePacket
++        {
++            uint32_t kickIndex;
++            uint32_t path;
++            uint32_t size;
++        };
++#pragma pack(pop)
++
++        struct Config
++        {
++            uint64_t target = 0u;
++            std::string directory;
++        };
++
++        const Config &config()
++        {
++            static const Config value = []
++            {
++                Config c;
++                if (const char *frame = std::getenv("PS2X_CAPTURE_FRAME"); frame && *frame)
++                    c.target = std::strtoull(frame, nullptr, 0);
++                if (const char *dir = std::getenv("PS2X_CAPTURE_DIR"); dir && *dir)
++                    c.directory = dir;
++                return c;
++            }();
++            return value;
++        }
++
++        struct Recorder
++        {
++            std::mutex mutex;
++            bool active = false;
++            bool done = false; // one capture per PS2X_CAPTURE_FRAME
++            uint64_t vsync = 0u;
++            size_t currentKick = 0u;
++            std::vector<FileKick> kicks;
++            std::vector<FileEvent> events;
++            std::vector<FilePacket> packets;
++            std::vector<uint8_t> packetData;
++        };
++
++        Recorder &recorder()
++        {
++            static Recorder value;
++            return value;
++        }
++
++        void clear(Recorder &r)
++        {
++            r.kicks.clear();
++            r.events.clear();
++            r.packets.clear();
++            r.packetData.clear();
++            r.currentKick = 0u;
++        }
++    }
++
++    bool active()
++    {
++        const Config &c = config();
++        if (c.target == 0u || c.directory.empty())
++            return false;
++        Recorder &r = recorder();
++        std::lock_guard<std::mutex> lock(r.mutex);
++        return r.active;
++    }
++
++    bool frameBoundary(uint64_t tick)
++    {
++        const Config &c = config();
++        if (c.target == 0u || c.directory.empty())
++            return false;
++        Recorder &r = recorder();
++        std::lock_guard<std::mutex> lock(r.mutex);
++        if (r.done)
++            return false;
++        if (!r.active)
++        {
++            if (tick >= c.target)
++            {
++                clear(r);
++                r.active = true;
++                r.vsync = tick;
++            }
++            return false;
++        }
++        return tick != r.vsync;
++    }
++
++    void finish(const uint8_t *localMemory, size_t size)
++    {
++        const Config &c = config();
++        Recorder &r = recorder();
++        std::lock_guard<std::mutex> lock(r.mutex);
++        if (!r.active)
++            return;
++
++        const std::filesystem::path directory(c.directory);
++        std::error_code error;
++        std::filesystem::create_directories(directory, error);
++        if (error)
++        {
++            std::fprintf(stderr, "[capture] cannot create %s: %s\n", c.directory.c_str(), error.message().c_str());
++            clear(r);
++            r.active = false;
++            r.done = true;
++            return;
++        }
++        const std::filesystem::path path = directory / ("capture_" + std::to_string(r.vsync) + ".bin");
++
++        FileHeader header{};
++        std::memcpy(header.magic, "CWN0", 4);
++        header.version = 1u;
++        header.headerSize = static_cast<uint32_t>(sizeof(FileHeader));
++        header.vsync = r.vsync;
++        header.kickCount = static_cast<uint32_t>(r.kicks.size());
++        header.eventCount = static_cast<uint32_t>(r.events.size());
++        header.packetCount = static_cast<uint32_t>(r.packets.size());
++        header.localMemorySize = static_cast<uint64_t>(size);
++        header.kickOffset = sizeof(FileHeader);
++        header.eventOffset = header.kickOffset + uint64_t(sizeof(FileKick)) * r.kicks.size();
++        header.packetOffset = header.eventOffset + uint64_t(sizeof(FileEvent)) * r.events.size();
++        header.packetDataOffset = header.packetOffset + uint64_t(sizeof(FilePacket)) * r.packets.size();
++        header.localOffset = header.packetDataOffset + r.packetData.size();
++
++        std::ofstream out(path, std::ios::binary);
++        out.write(reinterpret_cast<const char *>(&header), sizeof header);
++        for (const FileKick &kick : r.kicks)
++            out.write(reinterpret_cast<const char *>(&kick), sizeof kick);
++        for (const FileEvent &event : r.events)
++            out.write(reinterpret_cast<const char *>(&event), sizeof event);
++        for (const FilePacket &packet : r.packets)
++            out.write(reinterpret_cast<const char *>(&packet), sizeof packet);
++        if (!r.packetData.empty())
++            out.write(reinterpret_cast<const char *>(r.packetData.data()), std::streamsize(r.packetData.size()));
++        if (localMemory && size > 0u)
++            out.write(reinterpret_cast<const char *>(localMemory), std::streamsize(size));
++        const bool ok = static_cast<bool>(out);
++        std::fprintf(stderr, "[capture] %s: vsync %llu, %zu kicks, %zu events, %zu packets, %zu local bytes\n",
++                     ok ? "wrote" : "FAILED", static_cast<unsigned long long>(r.vsync), r.kicks.size(),
++                     r.events.size(), r.packets.size(), size);
++        clear(r);
++        r.active = false;
++        r.done = true;
++    }
++
++    void vu1Kick(unsigned unit, uint32_t entryPc, const uint8_t *data, uint32_t size, const float vf[32][4])
++    {
++        Recorder &r = recorder();
++        std::lock_guard<std::mutex> lock(r.mutex);
++        if (!r.active)
++            return;
++        FileKick kick{};
++        kick.unit = unit;
++        kick.entryPc = entryPc;
++        kick.dataSize = size;
++        kick.packetStart = static_cast<uint32_t>(r.packets.size());
++        kick.packetCount = 0u;
++        if (data && size > 0u)
++            std::memcpy(kick.data, data, std::min<size_t>(size, sizeof kick.data));
++        if (vf)
++            std::memcpy(kick.vf, vf, sizeof kick.vf);
++        r.kicks.push_back(kick);
++        r.currentKick = r.kicks.size() - 1u;
++    }
++
++    void xgkick(const uint8_t *data, uint32_t size, uint32_t path)
++    {
++        Recorder &r = recorder();
++        std::lock_guard<std::mutex> lock(r.mutex);
++        if (!r.active || !data || size == 0u)
++            return;
++        FilePacket packet{};
++        packet.kickIndex = static_cast<uint32_t>(r.currentKick);
++        packet.path = path;
++        packet.size = size;
++        r.packets.push_back(packet);
++        r.packetData.insert(r.packetData.end(), data, data + size);
++        if (r.currentKick < r.kicks.size())
++            ++r.kicks[r.currentKick].packetCount;
++    }
++
++    void gsEvent(const GSDebugHistoryEntry &entry)
++    {
++        Recorder &r = recorder();
++        std::lock_guard<std::mutex> lock(r.mutex);
++        if (!r.active)
++            return;
++        FileEvent event{};
++        event.kickIndex = static_cast<uint32_t>(r.currentKick);
++        event.kind = static_cast<uint32_t>(entry.kind);
++        event.reg = entry.reg;
++        event.vertexCount = entry.vertexCount;
++        event.regValue = entry.regValue;
++        event.alpha = entry.alpha;
++        event.test = entry.test;
++        event.primType = static_cast<uint32_t>(entry.prim.type);
++        event.iip = entry.prim.iip ? 1u : 0u;
++        event.tme = entry.prim.tme ? 1u : 0u;
++        event.fge = entry.prim.fge ? 1u : 0u;
++        event.abe = entry.prim.abe ? 1u : 0u;
++        event.aa1 = entry.prim.aa1 ? 1u : 0u;
++        event.fst = entry.prim.fst ? 1u : 0u;
++        event.ctxt = entry.prim.ctxt ? 1u : 0u;
++        event.fix = entry.prim.fix ? 1u : 0u;
++        event.tbp0 = entry.tex0.tbp0;
++        event.tbw = entry.tex0.tbw;
++        event.psm = entry.tex0.psm;
++        event.tw = entry.tex0.tw;
++        event.th = entry.tex0.th;
++        event.tcc = entry.tex0.tcc;
++        event.tfx = entry.tex0.tfx;
++        event.cbp = entry.tex0.cbp;
++        event.cpsm = entry.tex0.cpsm;
++        event.csm = entry.tex0.csm;
++        event.csa = entry.tex0.csa;
++        event.cld = entry.tex0.cld;
++        event.fbp = entry.frame.fbp;
++        event.fbw = entry.frame.fbw;
++        event.fbsm = entry.frame.psm;
++        event.fbmsk = entry.frame.fbmsk;
++        event.zbp = entry.zbuf.zbp;
++        event.zpsm = entry.zbuf.psm;
++        event.zmask = entry.zbuf.zmask ? 1u : 0u;
++        event.gifSize = entry.gifSizeBytes;
++        event.gifNloop = entry.gifNloop;
++        event.gifFlg = entry.gifFlg;
++        event.gifNreg = entry.gifNreg;
++        r.events.push_back(event);
++    }
++}
+diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+index 311fc8c..d482ec7 100644
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -1,5 +1,6 @@
+ #include "runtime/gs/gs_frontend.h"
+ #include "runtime/gs/gs_cpu_backend.h"
++#include "runtime/frame_capture.h"
+ #include "ps2_log.h"
+ #include "runtime/ps2_memory.h"
+ #include "runtime/transfer_buffers.h"
+@@ -370,6 +371,7 @@ GSDebugHistoryEntry GS::makeDebugEventUnlocked(GSDebugEventKind kind) const
+ 
+ void GS::recordDebugEventUnlocked(GSDebugHistoryEntry entry)
+ {
++    ps2x::frame_capture::gsEvent(entry);
+     if (m_debugHistoryPaused)
+     {
+         return;
+@@ -716,6 +718,7 @@ bool GS::usesRawCommands() const
+ 
+ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes, uint32_t path)
+ {
++    ps2x::frame_capture::xgkick(data, sizeBytes, path);
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     if (!data || sizeBytes < 16 || !m_backend)
+         return;
+@@ -1931,3 +1934,14 @@ void GSRasterBackend::SerializeState(ps2x::StateArchive &)
+ {
+     throw std::runtime_error("save states need the paraLLEl-GS backend");
+ }
++
++void GS::copyLocalMemory(std::vector<uint8_t> &out) const
++{
++    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    if (!m_localMemoryStorage || m_localMemorySize == 0u)
++    {
++        out.clear();
++        return;
++    }
++    out.assign(m_localMemoryStorage, m_localMemoryStorage + m_localMemorySize);
++}
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 2acaa5e..95a5cbb 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -5,6 +5,7 @@
+ #include "game_overrides.h"
+ #include "ps2_runtime_macros.h"
+ #include "runtime/gs/gs_frontend.h"
++#include "runtime/frame_capture.h"
+ #ifdef PS2X_GS_PARALLEL
+ #include "runtime/gs/gs_parallel_backend.h"
+ #endif
+@@ -507,6 +508,13 @@ static Texture2D UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth,
+         return s_shared.id != 0 ? s_shared : tex;
+     }
+ 
++    if (ps2x::frame_capture::frameBoundary(currentTick))
++    {
++        std::vector<uint8_t> localMemory;
++        rt->gs().copyLocalMemory(localMemory);
++        ps2x::frame_capture::finish(localMemory.data(), localMemory.size());
++    }
++
+     if (ps2x::shared_frames::ShownFrame shared{}; ps2x::shared_frames::showNewFrame(shared))
+     {
+         s_shared = Texture2D{shared.texture, int(shared.width), int(shared.height), 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+@@ -854,6 +862,9 @@ bool PS2Runtime::syncCoreSubsystems()
+     m_memory.setGifArbiter(&m_gifArbiter);
+     m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
+                                  {
++                                     // N0: every kick, compiled or not, plus its input state.
++                                     ps2x::frame_capture::vu1Kick(1u, startPC, m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
++                                                                  m_vu1.state().vf);
+                                      // shortcut: on the worker thread the EE context is not ours to read; the D/T
+                                      // enables come from the main context copy and the stop bits are not reported.
+                                      R5900Context *cpuContext = m_gsWorker || !m_eeScheduler ? nullptr : m_eeScheduler->currentContext();
+-- 
+2.54.0.windows.1
+

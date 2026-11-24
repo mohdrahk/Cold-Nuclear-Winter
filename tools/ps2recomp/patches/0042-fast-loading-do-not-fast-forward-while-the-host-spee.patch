@@ -1,0 +1,66 @@
+From 7e90513f95232c7d5efd91a12583b6628f5687ec Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Fri, 6 Nov 2026 22:43:40 +0300
+Subject: [PATCH 42/42] fast loading: do not fast-forward while the host speech
+ player plays
+
+CAR2, CAR3, BIO2, BIO3, RIN2 and WIN1 play their level stream through it with the
+SPU2 silent, so fast_loading ran the levels at 500 to 700 pad reads a second.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ps2xRuntime/include/runtime/host_audio.h | 2 ++
+ ps2xRuntime/src/lib/host_audio.cpp       | 7 +++++++
+ ps2xRuntime/src/lib/ps2_runtime.cpp      | 5 ++++-
+ 3 files changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/ps2xRuntime/include/runtime/host_audio.h b/ps2xRuntime/include/runtime/host_audio.h
+index c32215d..a5e12af 100644
+--- a/ps2xRuntime/include/runtime/host_audio.h
++++ b/ps2xRuntime/include/runtime/host_audio.h
+@@ -21,6 +21,8 @@ void startHostAudio(AudioPull pull, bool device);
+ // clip clears itself after its last frame.
+ void pushSpeech(const int16_t *frames, size_t count, int volume);
+ void stopSpeech();
++// True while a speech clip from pushSpeech is still playing.
++bool speechPlaying();
+ // Stops pulling before the source goes away, and closes the WAV file.
+ void stopHostAudio();
+ // Without a device nothing pulls: moves the produced frames to the WAV file, if any.
+diff --git a/ps2xRuntime/src/lib/host_audio.cpp b/ps2xRuntime/src/lib/host_audio.cpp
+index ef3ba96..87b091e 100644
+--- a/ps2xRuntime/src/lib/host_audio.cpp
++++ b/ps2xRuntime/src/lib/host_audio.cpp
+@@ -355,6 +355,13 @@ namespace ps2x
+         clip.volume = std::clamp(volume, 0, 100);
+     }
+ 
++    bool speechPlaying()
++    {
++        std::lock_guard<std::mutex> lock(speechClip().mutex);
++        const SpeechClip &clip = speechClip();
++        return clip.position < clip.pcm.size() / 2u;
++    }
++
+     void stopSpeech()
+     {
+         std::lock_guard<std::mutex> lock(speechClip().mutex);
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index d4e9ea1..2acaa5e 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -2658,7 +2658,10 @@ namespace
+     // (the scheduler also wants the frames mostly idle). settings.ini fast_loading.
+     bool silentForHalfASecond()
+     {
+-        return ps2x::hostSettings().fastLoading && g_fastLoadingIop && g_fastLoadingIop->silentAudioFrames() >= 24000u;
++        // The host speech player mixes outside the SPU2; while it plays the game is not loading
++        // (CAR2's level stream played through it and the level ran 20 times too fast).
++        return ps2x::hostSettings().fastLoading && g_fastLoadingIop && g_fastLoadingIop->silentAudioFrames() >= 24000u &&
++               !ps2x::speechPlaying();
+     }
+ 
+     void enableFastLoading(ps2x::iop::IopSubsystem *iop)
+-- 
+2.54.0.windows.1
+

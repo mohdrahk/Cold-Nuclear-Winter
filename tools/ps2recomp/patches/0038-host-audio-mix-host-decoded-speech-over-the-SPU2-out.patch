@@ -1,0 +1,110 @@
+From a55307f5dd6b34428020c82e87ee94f41516c1f5 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Fri, 6 Nov 2026 11:57:01 +0300
+Subject: [PATCH] host audio: mix host-decoded speech over the SPU2 output
+
+---
+ ps2xRuntime/include/runtime/host_audio.h |  5 +++
+ ps2xRuntime/src/lib/host_audio.cpp       | 56 ++++++++++++++++++++++++
+ 2 files changed, 61 insertions(+)
+
+diff --git a/ps2xRuntime/include/runtime/host_audio.h b/ps2xRuntime/include/runtime/host_audio.h
+index 0d4694f..c32215d 100644
+--- a/ps2xRuntime/include/runtime/host_audio.h
++++ b/ps2xRuntime/include/runtime/host_audio.h
+@@ -16,6 +16,11 @@ using AudioPull = std::function<size_t(int16_t *frames, size_t count)>;
+ // re-splice the sound. `device` needs raylib's audio device (InitAudioDevice).
+ // BDR_AUDIO_WAV=file also writes everything pulled to a WAV file.
+ void startHostAudio(AudioPull pull, bool device);
++// Host-decoded speech, mixed over the SPU2 output. `frames` are 48 kHz interleaved
++// stereo; `volume` is a percentage. A new push replaces the previous line, and the
++// clip clears itself after its last frame.
++void pushSpeech(const int16_t *frames, size_t count, int volume);
++void stopSpeech();
+ // Stops pulling before the source goes away, and closes the WAV file.
+ void stopHostAudio();
+ // Without a device nothing pulls: moves the produced frames to the WAV file, if any.
+diff --git a/ps2xRuntime/src/lib/host_audio.cpp b/ps2xRuntime/src/lib/host_audio.cpp
+index 8de296a..5c59487 100644
+--- a/ps2xRuntime/src/lib/host_audio.cpp
++++ b/ps2xRuntime/src/lib/host_audio.cpp
+@@ -57,6 +57,22 @@ namespace
+         return state;
+     }
+ 
++    // Host-decoded speech mixed over the SPU2 output (the in-engine streamed speech
++    // that the RWA path does not reach). 48 kHz interleaved stereo.
++    struct SpeechClip
++    {
++        std::mutex mutex;
++        std::vector<int16_t> pcm;
++        size_t position = 0u;
++        int volume = 0;
++    };
++
++    SpeechClip &speechClip()
++    {
++        static SpeechClip clip;
++        return clip;
++    }
++
+     void writeWavHeader(std::FILE *file, uint32_t frames)
+     {
+         const uint32_t dataBytes = frames * 4u;
+@@ -171,6 +187,28 @@ namespace
+             out[i * 2u] = int16_t(state.last[0] * volume / 100);
+             out[i * 2u + 1u] = int16_t(state.last[1] * volume / 100);
+         }
++        {
++            std::lock_guard<std::mutex> lock(speechClip().mutex);
++            SpeechClip &clip = speechClip();
++            const size_t available = clip.pcm.size() / 2u - clip.position;
++            const size_t mixFrames = std::min<size_t>(frames, available);
++            for (size_t i = 0u; i < mixFrames; ++i)
++            {
++                for (size_t channel = 0u; channel < 2u; ++channel)
++                {
++                    const int32_t mixed = int32_t(out[i * 2u + channel]) +
++                                          int32_t(clip.pcm[(clip.position + i) * 2u + channel]) * clip.volume / 100;
++                    out[i * 2u + channel] = int16_t(std::clamp<int32_t>(mixed, -32768, 32767));
++                }
++            }
++            clip.position += mixFrames;
++            if (clip.position >= clip.pcm.size() / 2u)
++            {
++                clip.pcm.clear();
++                clip.position = 0u;
++                clip.volume = 0;
++            }
++        }
+         if (state.outWav)
+         {
+             std::fwrite(out, 4, frames, state.outWav);
+@@ -257,6 +295,24 @@ namespace ps2x
+         return std::clamp(level / kTargetFrames, 0.5, 1.5);
+     }
+ 
++    void pushSpeech(const int16_t *frames, size_t count, int volume)
++    {
++        std::lock_guard<std::mutex> lock(speechClip().mutex);
++        SpeechClip &clip = speechClip();
++        clip.pcm.assign(frames, frames + count * 2u);
++        clip.position = 0u;
++        clip.volume = std::clamp(volume, 0, 100);
++    }
++
++    void stopSpeech()
++    {
++        std::lock_guard<std::mutex> lock(speechClip().mutex);
++        SpeechClip &clip = speechClip();
++        clip.pcm.clear();
++        clip.position = 0u;
++        clip.volume = 0;
++    }
++
+     void startHostAudio(AudioPull pull, bool device)
+     {
+         stopHostAudio();
+-- 
+2.54.0.windows.1
+

@@ -1,0 +1,75 @@
+From be42aee9d8d3998455ab7b4d67dbc5202c70cd68 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Mon, 2 Nov 2026 20:33:03 +0300
+Subject: [PATCH] GS: the libgraph stubs write DISPLAY in video clocks
+
+DW and DX count video clocks with MAGH following the width, as libgraph sets
+them. paraLLEl-GS models the display circuit, so pixel sizes with MAGH 0 gave a
+black picture with a sliver at the left edge.
+---
+ ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp | 21 +++++++++++++++++----
+ 1 file changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp
+index 2054393..1588ba8 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/GS.cpp
+@@ -783,6 +783,19 @@ namespace ps2_stubs
+         setReturnS32(ctx, 0);
+     }
+ 
++    // DISPLAY as libgraph sets it: DX and DW count video clocks (2560 across the
++    // screen), so MAGH follows the width, and DX and DY include the NTSC front
++    // porch. Pixel sizes with MAGH 0 show on the CPU rasterizer, which only
++    // divides DW by MAGH, but paraLLEl-GS models the display circuit and squeezes
++    // such a picture into a sliver at the left edge.
++    static uint64_t makeHardwareDisplay(uint32_t dx, uint32_t dy, uint32_t w, uint32_t h)
++    {
++        if (w == 0u)
++            w = 640u;
++        const uint32_t magh = (2560u + w - 1u) / w - 1u;
++        return makeDisplay(636u + dx * (magh + 1u), (h >= 288u ? 50u : 25u) + dy, magh, 0u, w * (magh + 1u) - 1u, h - 1u);
++    }
++
+     void sceGsResetGraph(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+         uint32_t mode = getRegU32(ctx, 4);
+@@ -815,7 +828,7 @@ namespace ps2_stubs
+             uint64_t pmode = makePmode(1, 0, 0, 0, 0, 0x80);
+             uint64_t smode2 = (interlace & 0x1) | ((ffmode & 0x1) << 1);
+             uint64_t dispfb = makeDispFb(0, 10, 0, 0, 0);
+-            uint64_t display = makeDisplay(0, 0, 0, 0, 639, 447);
++            uint64_t display = makeHardwareDisplay(0u, 0u, 640u, 448u);
+             uint64_t bgcolor = 0ULL;
+ 
+             if (runtime)
+@@ -901,7 +914,7 @@ namespace ps2_stubs
+         const uint64_t smode2 =
+             (static_cast<uint64_t>(g_gparam.interlace & 0x1u) << 0) |
+             (static_cast<uint64_t>(g_gparam.ffmode & 0x1u) << 1);
+-        const uint64_t display = makeDisplay(636u, 32u, 0u, 0u, w - 1u, h - 1u);
++        const uint64_t display = makeHardwareDisplay(0u, 0u, w, h);
+ 
+         const int32_t drawWidth = static_cast<int32_t>(w);
+         const int32_t drawHeight = static_cast<int32_t>(h);
+@@ -973,7 +986,7 @@ namespace ps2_stubs
+             (static_cast<uint64_t>(g_gparam.interlace & 0x1u) << 0) |
+             (static_cast<uint64_t>(g_gparam.ffmode & 0x1u) << 1);
+         const uint64_t dispfb = makeDispFb(0u, fbw, psm, 0u, 0u);
+-        const uint64_t display = makeDisplay(636u, 32u, 0u, 0u, w - 1u, h - 1u);
++        const uint64_t display = makeHardwareDisplay(0u, 0u, w, h);
+ 
+         const int32_t drawWidth = static_cast<int32_t>(w);
+         const int32_t drawHeight = static_cast<int32_t>(h);
+@@ -1023,7 +1036,7 @@ namespace ps2_stubs
+ 
+         uint32_t fbw = (w + 63) / 64;
+         uint64_t dispfb = makeDispFb(0, fbw, psm, 0, 0);
+-        uint64_t display = makeDisplay(dx, dy, 0, 0, w - 1, h - 1);
++        uint64_t display = makeHardwareDisplay(dx, dy, w, h);
+ 
+         writeGsDispEnv(rdram, envAddr, display, dispfb);
+         setReturnS32(ctx, 0);
+-- 
+2.54.0.windows.1
+

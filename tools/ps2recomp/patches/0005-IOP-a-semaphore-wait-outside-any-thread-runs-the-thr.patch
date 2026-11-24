@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Fri, 30 Oct 2026 22:11:30 +0300
+Subject: [PATCH 5/5] IOP: a semaphore wait outside any thread runs the threads
+ until it is free
+
+Port of cold-winter-recomp patch 0007 onto the Burnout Dominator runtime.
+---
+ ps2xIOP/src/emulator/core/iop_kernel.cpp | 27 ++++++++++++++++
+ ps2xIOP/src/emulator/core/iop_kernel.h   |  8 +++++
+ ps2xIOP/src/emulator/iop_emulator.cpp    | 41 ++++++++++++++++++++++++
+ 3 files changed, 76 insertions(+)
+
+diff --git a/ps2xIOP/src/emulator/core/iop_kernel.cpp b/ps2xIOP/src/emulator/core/iop_kernel.cpp
+index 543f882..face911 100644
+--- a/ps2xIOP/src/emulator/core/iop_kernel.cpp
++++ b/ps2xIOP/src/emulator/core/iop_kernel.cpp
+@@ -604,6 +604,24 @@ namespace ps2x::iop::detail
+                 cpu.yielded = true;
+                 setV0(0);
+             }
++            else if (m_outsideThreadWait)
++            {
++                // On a real IOP the RPC server thread would block here while the
++                // thread holding the semaphore runs and releases it. Run the
++                // threads until then, then take it.
++                const bool available = m_outsideThreadWait(id);
++                m_currentThread = nullptr;
++                const auto again = m_semaphores.find(id);
++                if (available && again != m_semaphores.end() && again->second.current > 0)
++                {
++                    --again->second.current;
++                    setV0(0);
++                }
++                else
++                {
++                    setV0(-1);
++                }
++            }
+             return true;
+         }
+         case 11:
+@@ -1011,3 +1029,12 @@ namespace ps2x::iop::detail
+         }
+     }
+ }
++
++namespace ps2x::iop::detail
++{
++    int IopKernel::semaphoreCount(int id) const
++    {
++        const auto it = m_semaphores.find(id);
++        return it == m_semaphores.end() ? -1 : it->second.current;
++    }
++}
+diff --git a/ps2xIOP/src/emulator/core/iop_kernel.h b/ps2xIOP/src/emulator/core/iop_kernel.h
+index af415ff..6da1eaa 100644
+--- a/ps2xIOP/src/emulator/core/iop_kernel.h
++++ b/ps2xIOP/src/emulator/core/iop_kernel.h
+@@ -83,6 +83,13 @@ namespace ps2x::iop::detail
+ 
+         [[nodiscard]] size_t threadCount() const noexcept { return m_threads.size(); }
+ 
++        // Guest code that runs outside any IOP thread (an RPC or SIF command
++        // handler called from the EE) cannot block. When it waits on a
++        // semaphore that is taken, the kernel calls this to run the threads
++        // until the semaphore is free; it returns whether it is.
++        void setOutsideThreadWait(std::function<bool(int)> wait) { m_outsideThreadWait = std::move(wait); }
++        [[nodiscard]] int semaphoreCount(int id) const;
++
+         // One line per thread, semaphore and event flag, for diagnostics. `symbolize`
+         // turns a guest address into text such as "RWA.IRX+0x1234".
+         void describe(std::vector<std::string> &lines,
+@@ -149,6 +156,7 @@ namespace ps2x::iop::detail
+         uint32_t m_nextSemaphoreId = 1;
+         uint32_t m_nextEventFlagId = 1;
+         IopThread *m_currentThread = nullptr;
++        std::function<bool(int)> m_outsideThreadWait;
+ 
+         bool m_logEnabled = false;
+         std::function<std::string(uint32_t)> m_symbolize;
+diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
+index c4e8d11..6934f4d 100644
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -166,6 +166,8 @@ namespace ps2x::iop::detail
+             if (kernelLog)
+                 kernel.enableLog([this](uint32_t address)
+                                  { return symbolize(address); });
++            kernel.setOutsideThreadWait([this](int id)
++                                        { return runThreadsUntilSemaphore(id); });
+         }
+ 
+         std::string symbolize(uint32_t address) const
+@@ -923,6 +925,45 @@ namespace ps2x::iop::detail
+             }
+         }
+ 
++        // For a semaphore wait made outside any thread (see
++        // IopKernel::setOutsideThreadWait): run the threads, advancing IOP time
++        // when none is ready, until the semaphore is free or the limit passes.
++        bool runThreadsUntilSemaphore(int id)
++        {
++            constexpr uint64_t kLimitCycles = 36864000u; // one second of IOP time
++            const uint64_t limit = totalCycles + kLimitCycles;
++            while (kernel.semaphoreCount(id) == 0 && totalCycles < limit)
++            {
++                if (totalCycles >= memory.spu().dueCycle())
++                    memory.spu().advanceTo(totalCycles);
++                servicePendingDmaInterrupts();
++                servicePendingGuestCallbacks();
++                timrman.serviceDue(totalCycles, *this);
++                uint64_t nextWake = limit;
++                IopThread *next = kernel.beginNextReady(totalCycles, nextWake);
++                if (!next)
++                {
++                    for (const auto &[irq, completionCycle] : pendingDmaInterrupts)
++                        nextWake = std::min(nextWake, completionCycle);
++                    if (!pendingGuestCallbacks.empty())
++                        nextWake = std::min(nextWake, pendingGuestCallbacks.begin()->first);
++                    nextWake = std::min(nextWake, memory.spu().dueCycle());
++                    nextWake = timrman.nextEventCycle(nextWake);
++                    totalCycles = std::max(totalCycles + 1u, std::min(limit, nextWake));
++                    continue;
++                }
++                const uint64_t before = totalCycles;
++                runCpu(next->cpu, static_cast<uint32_t>(std::min<uint64_t>(kDefaultSlice, limit - totalCycles)));
++                kernel.endTimeslice(*next, kThreadReturnSentinel);
++                if (totalCycles == before)
++                    ++totalCycles;
++            }
++            if (kernel.semaphoreCount(id) == 0)
++                log(LogLevel::Warning, "[IOP] semaphore " + std::to_string(id) +
++                                           " still taken after a second of IOP time; the waiting handler goes on without it");
++            return kernel.semaphoreCount(id) > 0;
++        }
++
+         ModuleLoadResult loadImage(std::string path, std::span<const uint8_t> image, const void *arguments, uint32_t argumentSize)
+         {
+             ModuleLoadResult result{true, -1, -1};

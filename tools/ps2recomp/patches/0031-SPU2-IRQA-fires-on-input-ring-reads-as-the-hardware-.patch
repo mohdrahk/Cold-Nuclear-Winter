@@ -1,0 +1,27 @@
+From 4b1803cb8ebc35f4eb66822a8ebb3fc543371b75 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Wed, 4 Nov 2026 19:49:52 +0300
+Subject: [PATCH] SPU2: IRQA fires on input-ring reads, as the hardware does
+
+---
+ ps2xIOP/src/emulator/core/iop_spu2.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/ps2xIOP/src/emulator/core/iop_spu2.cpp b/ps2xIOP/src/emulator/core/iop_spu2.cpp
+index 37918b6..94fbdc8 100644
+--- a/ps2xIOP/src/emulator/core/iop_spu2.cpp
++++ b/ps2xIOP/src/emulator/core/iop_spu2.cpp
+@@ -766,6 +766,10 @@ namespace ps2x::iop::detail
+             const uint32_t inBase = 0x2000u + static_cast<uint32_t>(core) * 0x400u;
+             const int16_t sndLeft = static_cast<int16_t>(m_ram[inBase + state.outPosition]);
+             const int16_t sndRight = static_cast<int16_t>(m_ram[inBase + 0x200u + state.outPosition]);
++            // IRQA fires on any access to its address, reads included. Games set it inside the
++            // input ring to learn when the SPU2 consumed their stream (PCSX2's SPU2 article).
++            testIrqAllCores(inBase + state.outPosition);
++            testIrqAllCores(inBase + 0x200u + state.outPosition);
+             // BVOL (0x76C/0x76E, +0x28 for core 1) scales the input stream, as AVOL does the
+             // external one.
+             const uint32_t bvol = (0x76Cu + 0x28u * static_cast<uint32_t>(core)) >> 1;
+-- 
+2.54.0.windows.1
+

@@ -1,0 +1,49 @@
+From 19fa960ce948c021068a3a784b013a79af65eadb Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Wed, 4 Nov 2026 19:30:53 +0300
+Subject: [PATCH] SPU2: trace the ADMA input peak and BVOL
+
+---
+ ps2xIOP/src/emulator/core/iop_spu2.cpp | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/ps2xIOP/src/emulator/core/iop_spu2.cpp b/ps2xIOP/src/emulator/core/iop_spu2.cpp
+index c866ca6..37918b6 100644
+--- a/ps2xIOP/src/emulator/core/iop_spu2.cpp
++++ b/ps2xIOP/src/emulator/core/iop_spu2.cpp
+@@ -651,6 +651,7 @@ namespace ps2x::iop::detail
+         // Core 0's output enters core 1 as its external input; core 1's output is the SPU2's.
+         int32_t external[2] = {0, 0};
+         int32_t output[2] = {0, 0};
++        static int32_t s_inputPeak[CoreCount] = {0, 0};
+         for (int core = 0; core < CoreCount; ++core)
+         {
+             Core &state = m_cores[static_cast<size_t>(core)];
+@@ -735,11 +736,14 @@ namespace ps2x::iop::detail
+                     s_ticks[core] = 0u;
+                     const uint32_t c0x = static_cast<uint32_t>(core) * 0x400u + 0x180u;
+                     const auto mask24 = [&](uint32_t r) { return (static_cast<uint32_t>(m_raw[(c0x + r) >> 1]) << 16u) | m_raw[(c0x + r + 2u) >> 1]; };
+-                    std::fprintf(stderr, "[spu] core %d mix peak %d master %d %d mmix %04x avol %d %d regs180-194 pmon %06x non %06x vmixl %06x vmixel %06x vmixr %06x vmixer %06x dry %06x %06x\n",
+-                                 core, s_peak[core], state.master[0].level, state.master[1].level, m_raw[(static_cast<uint32_t>(core) * 0x400u + RegMmix) >> 1],
++                    std::fprintf(stderr, "[spu] core %d mix peak %d input %d bvol %d master %d %d mmix %04x avol %d %d regs180-194 pmon %06x non %06x vmixl %06x vmixel %06x vmixr %06x vmixer %06x dry %06x %06x\n",
++                                 core, s_peak[core], s_inputPeak[core],
++                                 static_cast<int16_t>(m_raw[(0x76Cu + 0x28u * static_cast<uint32_t>(core)) >> 1]),
++                                 state.master[0].level, state.master[1].level, m_raw[(static_cast<uint32_t>(core) * 0x400u + RegMmix) >> 1],
+                                  static_cast<int16_t>(m_raw[(RegAvol + 0x28u) >> 1]), static_cast<int16_t>(m_raw[((RegAvol + 0x28u) >> 1) + 1u]),
+                                  mask24(0x0u), mask24(0x4u), mask24(0x8u), mask24(0xCu), mask24(0x10u), mask24(0x14u), dryMask[0], dryMask[1]);
+                     s_peak[core] = 0;
++                    s_inputPeak[core] = 0;
+                     for (int v = 0; v < VoiceCount; ++v)
+                     {
+                         const Voice &tv = state.voices[static_cast<size_t>(v)];
+@@ -767,6 +771,7 @@ namespace ps2x::iop::detail
+             const uint32_t bvol = (0x76Cu + 0x28u * static_cast<uint32_t>(core)) >> 1;
+             const int32_t input0 = (sndLeft * static_cast<int16_t>(m_raw[bvol])) >> 15;
+             const int32_t input1 = (sndRight * static_cast<int16_t>(m_raw[bvol + 1u])) >> 15;
++            s_inputPeak[core] = std::max({s_inputPeak[core], std::abs(input0), std::abs(input1)});
+             const int32_t dryLeft = clamp16(((mmix & 0x800u) ? voices[0] : 0) + ((mmix & 0x008u) ? external[0] : 0) +
+                                             ((mmix & 0x080u) ? input0 : 0));
+             const int32_t dryRight = clamp16(((mmix & 0x400u) ? voices[1] : 0) + ((mmix & 0x004u) ? external[1] : 0) +
+-- 
+2.54.0.windows.1
+

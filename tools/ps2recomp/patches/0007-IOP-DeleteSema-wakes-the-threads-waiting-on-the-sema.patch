@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Fri, 30 Oct 2026 22:50:30 +0300
+Subject: [PATCH] IOP: DeleteSema wakes the threads waiting on the semaphore
+
+They wake with KE_WAIT_DELETE (-425), as on the IOP kernel. RenderWare
+Audio's reset (type 0x12) deletes the semaphore its worker thread waits on
+and then waits for the worker to release the audio lock; with the waiter left
+asleep the reset never finished.
+---
+ ps2xIOP/src/emulator/core/iop_kernel.cpp | 22 +++++++++++++++++++++-
+ 1 file changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/ps2xIOP/src/emulator/core/iop_kernel.cpp b/ps2xIOP/src/emulator/core/iop_kernel.cpp
+index face911..20701ec 100644
+--- a/ps2xIOP/src/emulator/core/iop_kernel.cpp
++++ b/ps2xIOP/src/emulator/core/iop_kernel.cpp
+@@ -562,8 +562,28 @@ namespace ps2x::iop::detail
+             return true;
+         }
+         case 5:
+-            setV0(m_semaphores.erase(static_cast<int>(cpu.gpr[4])) != 0u ? 0 : -1);
++        {
++            const int id = static_cast<int>(cpu.gpr[4]);
++            if (m_semaphores.erase(id) == 0u)
++            {
++                setV0(-1);
++                return true;
++            }
++            // Threads waiting on a deleted semaphore wake with KE_WAIT_DELETE,
++            // as on the IOP kernel. RenderWare Audio's reset deletes the
++            // semaphore its worker thread waits on and expects it to wake.
++            for (auto &[threadId, thread] : m_threads)
++            {
++                if (thread.state == IopThreadState::Semaphore && thread.waitId == id)
++                {
++                    thread.state = IopThreadState::Ready;
++                    thread.waitId = 0;
++                    thread.cpu.gpr[2] = static_cast<uint32_t>(-425);
++                }
++            }
++            setV0(0);
+             return true;
++        }
+         case 6:
+         case 7:
+         {

@@ -1,0 +1,122 @@
+From 13d236c2d029a11b57be9685bf352b5eed3eb834 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Tue, 24 Nov 2026 02:59:41 +0300
+Subject: [PATCH] Captures: a series (PS2X_CAPTURE_EVERY, _COUNT, _VSYNCS);
+ CW_PCSX2_API=sw for PCSX2's software renderer
+
+PS2X_CAPTURE_EVERY=N takes a VU1/GS capture every N vsyncs from PS2X_CAPTURE_FRAME, up to
+PS2X_CAPTURE_COUNT (40); PS2X_CAPTURE_VSYNCS sets how long each lasts (2), since a slow run
+needs more than two vsyncs for a whole frame. CW_PCSX2_API=sw opens cw-gs.dll with PCSX2's
+software renderer, for telling its hardware texture cache apart from the GS stream.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ps2xRuntime/src/lib/frame_capture.cpp       | 24 ++++++++++++++++-----
+ ps2xRuntime/src/lib/gs/gs_pcsx2_backend.cpp |  2 +-
+ ps2xRuntime/src/lib/ps2_runtime.cpp         |  6 +++++-
+ 3 files changed, 25 insertions(+), 7 deletions(-)
+
+diff --git a/ps2xRuntime/src/lib/frame_capture.cpp b/ps2xRuntime/src/lib/frame_capture.cpp
+index 6acf5b9..845b08b 100644
+--- a/ps2xRuntime/src/lib/frame_capture.cpp
++++ b/ps2xRuntime/src/lib/frame_capture.cpp
+@@ -81,6 +81,9 @@ namespace ps2x::frame_capture
+         struct Config
+         {
+             uint64_t target = 0u;
++            uint64_t every = 0u; // PS2X_CAPTURE_EVERY: then a capture every N vsyncs from target
++            uint64_t count = 40u; // PS2X_CAPTURE_COUNT: how many with PS2X_CAPTURE_EVERY
++            uint64_t vsyncs = 2u; // PS2X_CAPTURE_VSYNCS: how long one capture lasts
+             std::string directory;
+         };
+ 
+@@ -93,6 +96,12 @@ namespace ps2x::frame_capture
+                     c.target = std::strtoull(frame, nullptr, 0);
+                 if (const char *dir = std::getenv("PS2X_CAPTURE_DIR"); dir && *dir)
+                     c.directory = dir;
++                if (const char *every = std::getenv("PS2X_CAPTURE_EVERY"); every && *every)
++                    c.every = std::strtoull(every, nullptr, 0);
++                if (const char *count = std::getenv("PS2X_CAPTURE_COUNT"); count && *count)
++                    c.count = std::strtoull(count, nullptr, 0);
++                if (const char *vsyncs = std::getenv("PS2X_CAPTURE_VSYNCS"); vsyncs && *vsyncs)
++                    c.vsyncs = std::max<uint64_t>(1u, std::strtoull(vsyncs, nullptr, 0));
+                 return c;
+             }();
+             return value;
+@@ -102,8 +111,10 @@ namespace ps2x::frame_capture
+         {
+             std::mutex mutex;
+             bool active = false;
+-            bool done = false; // one capture per PS2X_CAPTURE_FRAME
++            bool done = false; // one capture per PS2X_CAPTURE_FRAME (or PS2X_CAPTURE_COUNT)
+             uint64_t vsync = 0u;
++            uint64_t next = 0u;    // the vsync the next capture starts at (0: PS2X_CAPTURE_FRAME)
++            uint64_t written = 0u;
+             size_t currentKick = 0u;
+             std::vector<FileKick> kicks;
+             std::vector<FileEvent> events;
+@@ -148,7 +159,7 @@ namespace ps2x::frame_capture
+             return false;
+         if (!r.active)
+         {
+-            if (tick >= c.target)
++            if (tick >= (r.next ? r.next : c.target))
+             {
+                 clear(r);
+                 r.active = true;
+@@ -156,8 +167,9 @@ namespace ps2x::frame_capture
+             }
+             return false;
+         }
+-        // Two EE vsyncs: one whole game frame at 30 fps, wherever the GS worker runs its share.
+-        return tick >= r.vsync + 2u;
++        // Two EE vsyncs (PS2X_CAPTURE_VSYNCS): one whole game frame at 30 fps, wherever the GS worker
++        // runs its share; slower runs (the CPU GS at about 24 fps) need more to hold a whole frame.
++        return tick >= r.vsync + c.vsyncs;
+     }
+ 
+     void finish(const uint8_t *localMemory, size_t size)
+@@ -214,7 +226,9 @@ namespace ps2x::frame_capture
+                      r.events.size(), r.packets.size(), size);
+         clear(r);
+         r.active = false;
+-        r.done = true;
++        ++r.written;
++        r.done = c.every == 0u || r.written >= c.count;
++        r.next = r.vsync + c.every;
+     }
+ 
+     void vu1Kick(unsigned unit, uint32_t entryPc, const uint8_t *data, uint32_t size, const float vf[32][4],
+diff --git a/ps2xRuntime/src/lib/gs/gs_pcsx2_backend.cpp b/ps2xRuntime/src/lib/gs/gs_pcsx2_backend.cpp
+index f5337d8..dd8b2cd 100644
+--- a/ps2xRuntime/src/lib/gs/gs_pcsx2_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_pcsx2_backend.cpp
+@@ -384,7 +384,7 @@ namespace
+                 m_snapDir = d;
+             if (const char *e = std::getenv("CW_GS_SNAP_EVERY"))
+                 m_snapEvery = std::strtoull(e, nullptr, 10);
+-            std::printf("[gs] PCSX2 GS backend (cw-gs.dll, %s, %gx)\n", api == 2 ? "DX12" : api == 3 ? "Vulkan" : "DX11", scale);
++            std::printf("[gs] PCSX2 GS backend (cw-gs.dll, %s, %gx)\n", api == 2 ? "DX12" : api == 3 ? "Vulkan" : api == 5 ? "software" : "DX11", scale);
+ #else
+             (void)scale, (void)api;
+             throw std::runtime_error("cw-gs.dll is Windows only");
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 311db52..4142646 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -857,7 +857,11 @@ static bool wantsPcsx2GS()
+ static void installPcsx2GSBackend(GS &gs, PS2Memory &memory, bool gsThread)
+ {
+     const ps2x::HostSettings &settings = ps2x::hostSettings();
+-    const int api = settings.pcsx2Api == "dx12" ? 2 : settings.pcsx2Api == "vulkan" ? 3 : 1;
++    int api = settings.pcsx2Api == "dx12" ? 2 : settings.pcsx2Api == "vulkan" ? 3 : 1;
++    // Tests: CW_PCSX2_API=sw runs PCSX2's software renderer (cwgs_open's 5), to tell its
++    // hardware texture cache apart from the GS stream.
++    if (const char *forced = std::getenv("CW_PCSX2_API"); forced && std::string(forced) == "sw")
++        api = 5;
+     try
+     {
+         gs.setRasterBackend(CreatePcsx2GSBackend(memory.gs(), static_cast<float>(settings.pcsx2Scale), api));
+-- 
+2.54.0.windows.1
+

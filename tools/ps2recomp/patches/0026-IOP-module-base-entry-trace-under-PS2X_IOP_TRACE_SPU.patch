@@ -1,0 +1,29 @@
+From d53789f71a15fd1526a99f8ed453f464a7dde12a Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Wed, 4 Nov 2026 17:26:47 +0300
+Subject: [PATCH] IOP: module base/entry trace under PS2X_IOP_TRACE_SPU
+
+---
+ ps2xIOP/src/emulator/iop_emulator.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
+index 50a0010..d143def 100644
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -994,6 +994,12 @@ namespace ps2x::iop::detail
+             module.size = loaded.size;
+             module.entry = loaded.entry;
+             module.gp = loaded.gp;
++            if (const char *trace = std::getenv("PS2X_IOP_TRACE_SPU"))
++            {
++                if (trace[0] != '\0' && trace[0] != '0')
++                    std::fprintf(stderr, "[module] %s base %08x size %x entry %08x gp %08x\n",
++                                 module.name.c_str(), module.base, module.size, module.entry, module.gp);
++            }
+ 
+             // An IOP module starts as start(argc, argv), the way LoadStartModule
+             // calls it: argv[0] is the module path, followed by the
+-- 
+2.54.0.windows.1
+

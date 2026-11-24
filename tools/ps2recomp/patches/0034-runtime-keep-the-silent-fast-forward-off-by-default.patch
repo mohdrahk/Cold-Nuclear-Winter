@@ -1,0 +1,25 @@
+From 66cfce68ec15f908fac1a9795824550a27516c67 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Thu, 5 Nov 2026 19:57:19 +0300
+Subject: [PATCH] runtime: keep the silent fast-forward off by default
+
+---
+ ps2xRuntime/include/runtime/host_settings.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/ps2xRuntime/include/runtime/host_settings.h b/ps2xRuntime/include/runtime/host_settings.h
+index 9fafad1..b528d5b 100644
+--- a/ps2xRuntime/include/runtime/host_settings.h
++++ b/ps2xRuntime/include/runtime/host_settings.h
+@@ -23,7 +23,7 @@ namespace ps2x
+         bool fxaa = false;           // FXAA on the frame before it is scaled to the window
+         bool hudSmoothing = true;    // the HUD's bilinear art interpolated per sample at 2x and 4x (no menu row)
+         bool gsThread = true;        // VIF1, VU1 and GS submission on a second thread
+-        bool fastLoading = true;     // run faster than real time while the game is silent and idle
++        bool fastLoading = false;    // run faster than real time while the game is silent and idle
+         bool keepSpeed = true;       // COP0 Count runs: the game steps more when frames come late
+         float stickDeadzone = 0.12f;
+         bool vibration = true;       // the game's pad vibration on the host gamepad
+-- 
+2.54.0.windows.1
+

@@ -1,0 +1,70 @@
+From d4003fe9aa4557f08955ce92483be2ab6aa89314 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Wed, 4 Nov 2026 01:10:10 +0300
+Subject: [PATCH] SPU2: BDR_TRACE_SPU_VOICES logs heard voices once a second
+ and every key on
+
+---
+ ps2xIOP/src/emulator/core/iop_spu2.cpp | 32 ++++++++++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/ps2xIOP/src/emulator/core/iop_spu2.cpp b/ps2xIOP/src/emulator/core/iop_spu2.cpp
+index affb422..96a03d9 100644
+--- a/ps2xIOP/src/emulator/core/iop_spu2.cpp
++++ b/ps2xIOP/src/emulator/core/iop_spu2.cpp
+@@ -4,6 +4,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ 
+ namespace ps2x::iop::detail
+@@ -439,6 +440,10 @@ namespace ps2x::iop::detail
+     {
+         Core &state = m_cores[static_cast<size_t>(core)];
+         Voice &voice = state.voices[static_cast<size_t>(voiceIndex)];
++        static const bool s_traceKeyOn = std::getenv("BDR_TRACE_SPU_VOICES") != nullptr;
++        if (s_traceKeyOn)
++            std::fprintf(stderr, "[spu-kon] c%d v%02d start %05x loop %05x pitch %04x vol %d %d\n", core, voiceIndex, voice.startAddress,
++                         voice.loopAddress, voice.pitch, voice.volume[0].level, voice.volume[1].level);
+         // The loop address is left as it is (PCSX2's V_Voice::Start): drivers point one-shot
+         // samples at a silent loop by writing it, before or after the key on.
+         voice.nextAddress = voice.startAddress;
+@@ -693,6 +698,33 @@ namespace ps2x::iop::detail
+                 }
+             }
+ 
++            // BDR_TRACE_SPU_VOICES: once a second, every voice heard on this core and the loudest mix before clamping.
++            static const bool s_traceVoices = std::getenv("BDR_TRACE_SPU_VOICES") != nullptr;
++            if (s_traceVoices)
++            {
++                static int32_t s_peak[CoreCount] = {0, 0};
++                static uint32_t s_ticks[CoreCount] = {0u, 0u};
++                s_peak[core] = std::max({s_peak[core], std::abs(voices[0]), std::abs(voices[1])});
++                if (++s_ticks[core] >= 48000u)
++                {
++                    s_ticks[core] = 0u;
++                    const uint32_t c0x = static_cast<uint32_t>(core) * 0x400u + 0x180u;
++                    const auto mask24 = [&](uint32_t r) { return (static_cast<uint32_t>(m_raw[(c0x + r) >> 1]) << 16u) | m_raw[(c0x + r + 2u) >> 1]; };
++                    std::fprintf(stderr, "[spu] core %d mix peak %d master %d %d mmix %04x avol %d %d regs180-194 pmon %06x non %06x vmixl %06x vmixel %06x vmixr %06x vmixer %06x dry %06x %06x\n",
++                                 core, s_peak[core], state.master[0].level, state.master[1].level, m_raw[(static_cast<uint32_t>(core) * 0x400u + RegMmix) >> 1],
++                                 static_cast<int16_t>(m_raw[(RegAvol + 0x28u) >> 1]), static_cast<int16_t>(m_raw[((RegAvol + 0x28u) >> 1) + 1u]),
++                                 mask24(0x0u), mask24(0x4u), mask24(0x8u), mask24(0xCu), mask24(0x10u), mask24(0x14u), dryMask[0], dryMask[1]);
++                    s_peak[core] = 0;
++                    for (int v = 0; v < VoiceCount; ++v)
++                    {
++                        const Voice &tv = state.voices[static_cast<size_t>(v)];
++                        if (tv.active && (tv.volume[0].level != 0 || tv.volume[1].level != 0))
++                            std::fprintf(stderr, "[spu]   v%02d pitch %04x env %5d vol %6d %6d next %05x loop %05x\n", v, tv.pitch, tv.level, tv.volume[0].level,
++                                         tv.volume[1].level, tv.nextAddress, tv.loopAddress);
++                    }
++                }
++            }
++
+             state.master[0].step();
+             state.master[1].step();
+             if ((state.attr & AttrEnable) == 0u)
+-- 
+2.54.0.windows.1
+

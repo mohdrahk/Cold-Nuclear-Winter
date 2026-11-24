@@ -1,0 +1,6 @@
+# Game executables must stay byte-exact (no line-ending conversion)
+game/** binary
+# Shell scripts run inside Linux containers from the Windows checkout
+*.sh text eol=lf
+# PS2Recomp patches are applied with git am inside Linux containers
+*.patch text eol=lf

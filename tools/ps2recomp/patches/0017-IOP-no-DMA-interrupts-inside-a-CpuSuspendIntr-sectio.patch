@@ -1,0 +1,32 @@
+From e027c5632f7bb13f7043077eb9c64002839e777c Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Tue, 3 Nov 2026 12:59:08 +0300
+Subject: [PATCH 17/19] IOP: no DMA interrupts inside a CpuSuspendIntr section
+
+The idle paths still deliver them, whatever a blocked thread left I_CTRL at.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ps2xIOP/src/emulator/iop_emulator.cpp | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
+index 6934f4d..50a0010 100644
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -683,7 +683,11 @@ namespace ps2x::iop::detail
+                     break;
+                 if (totalCycles >= memory.spu().dueCycle())
+                     memory.spu().advanceTo(totalCycles);
+-                if (!servicingDmaInterrupts && !pendingDmaInterrupts.empty())
++                // Not inside a CpuSuspendIntr section, as on the console: RenderWare Audio reads
++                // ATTR and writes it back in one, and a DMA end between the two left the finished
++                // transfer's mode in ATTR, which refuses every later transfer. The scheduler's
++                // idle paths still deliver, whatever a blocked thread left I_CTRL at.
++                if (!servicingDmaInterrupts && !pendingDmaInterrupts.empty() && memory.interruptControl() != 0u)
+                     servicePendingDmaInterrupts();
+                 if (!servicingGuestCallbacks && !pendingGuestCallbacks.empty())
+                     servicePendingGuestCallbacks();
+-- 
+2.54.0.windows.1
+

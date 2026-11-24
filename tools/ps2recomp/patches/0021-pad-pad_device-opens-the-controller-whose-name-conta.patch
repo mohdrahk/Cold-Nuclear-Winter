@@ -1,0 +1,142 @@
+From 583790c5d189c5bd49ea9af388624f8ec9a67ea8 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Wed, 4 Nov 2026 12:36:47 +0300
+Subject: [PATCH] pad: pad_device opens the controller whose name contains the
+ setting
+
+---
+ ps2xRuntime/include/runtime/host_settings.h |  1 +
+ ps2xRuntime/src/lib/ps2_pad.cpp             | 68 ++++++++++++++++++++-
+ 2 files changed, 66 insertions(+), 3 deletions(-)
+
+diff --git a/ps2xRuntime/include/runtime/host_settings.h b/ps2xRuntime/include/runtime/host_settings.h
+index 3663208..9fafad1 100644
+--- a/ps2xRuntime/include/runtime/host_settings.h
++++ b/ps2xRuntime/include/runtime/host_settings.h
+@@ -28,6 +28,7 @@ namespace ps2x
+         float stickDeadzone = 0.12f;
+         bool vibration = true;       // the game's pad vibration on the host gamepad
+         std::string gamepadMappings; // extra SDL_GameControllerDB mappings file
++        std::string padDevice;      // part of a controller name to open; empty: the first one
+         int volume = 100;            // sound volume in percent
+         // "60" or "50": the answer to the game's boot question. 61 to 500 answers 60
+         // and runs the game that many frames a second (Burnout: src/burnout_frame_rate.cpp).
+diff --git a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
+index cce8dd8..91afe87 100644
+--- a/ps2xRuntime/src/lib/ps2_pad.cpp
++++ b/ps2xRuntime/src/lib/ps2_pad.cpp
+@@ -4,14 +4,16 @@
+ #include "runtime/host_settings.h"
+ #include "runtime/settings_menu.h"
+ #include <algorithm>
++#include <cctype>
+ #include <cmath>
+ #include <cstring>
++#include <iostream>
++#include <string>
+ #include <utility>
+ 
+ #if defined(PS2X_HAS_SDL2)
+ #define SDL_MAIN_HANDLED
+ #include <SDL2/SDL.h>
+-#include <iostream>
+ #endif
+ 
+ namespace
+@@ -43,6 +45,36 @@ namespace
+         float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f;
+     };
+ 
++    // hostSettings().padDevice, matched against a controller name without case. Empty matches
++    // the first controller, which is what the port did before the setting existed.
++    bool matchesWantedPad(const char *name)
++    {
++        const std::string &wanted = ps2x::hostSettings().padDevice;
++        if (wanted.empty())
++            return true;
++        if (!name || !*name)
++            return false;
++        std::string have(name), want(wanted);
++        std::transform(have.begin(), have.end(), have.begin(),
++                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++        std::transform(want.begin(), want.end(), want.begin(),
++                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++        return have.find(want) != std::string::npos;
++    }
++
++    void warnNoMatchingPad()
++    {
++        const std::string &wanted = ps2x::hostSettings().padDevice;
++        if (wanted.empty())
++            return;
++        static bool warned = false;
++        if (!warned)
++        {
++            warned = true;
++            std::cerr << "[pad] no controller matches \"" << wanted << "\"; no pad input until one does" << std::endl;
++        }
++    }
++
+ #if defined(PS2X_HAS_SDL2)
+     SDL_GameController *g_controller = nullptr;
+ 
+@@ -85,11 +117,24 @@ namespace
+             SDL_GameControllerClose(controller);
+             controller = nullptr;
+         }
++        static const bool listed = []
++        {
++            for (int index = 0; index < SDL_NumJoysticks(); ++index)
++                if (SDL_IsGameController(index))
++                    if (const char *name = SDL_GameControllerNameForIndex(index))
++                        std::cerr << "[pad] controller " << index << ": " << name << std::endl;
++            return true;
++        }();
++        (void)listed;
+         for (int index = 0; !controller && index < SDL_NumJoysticks(); ++index)
+-            if (SDL_IsGameController(index) && (controller = SDL_GameControllerOpen(index)))
++            if (SDL_IsGameController(index) && matchesWantedPad(SDL_GameControllerNameForIndex(index)) &&
++                (controller = SDL_GameControllerOpen(index)))
+                 std::cerr << "[pad] gamepad: " << SDL_GameControllerName(controller) << std::endl;
+         if (!controller)
++        {
++            warnNoMatchingPad();
+             return false;
++        }
+ 
+         static constexpr std::pair<SDL_GameControllerButton, uint16_t> kButtons[] = {
+             {SDL_CONTROLLER_BUTTON_DPAD_UP, PAD_UP}, {SDL_CONTROLLER_BUTTON_DPAD_DOWN, PAD_DOWN},
+@@ -125,12 +170,29 @@ namespace
+     // Without SDL2: raylib's gamepads (GLFW and its built-in SDL_GameControllerDB subset).
+     bool readGamepad(GamepadInput &input)
+     {
++        static const bool listed = []
++        {
++            for (int index = 0; index < 4; ++index)
++                if (IsGamepadAvailable(index))
++                    std::cerr << "[pad] controller " << index << ": " << GetGamepadName(index) << std::endl;
++            return true;
++        }();
++        (void)listed;
+         int gamepad = -1;
+         for (int index = 0; index < 4 && gamepad < 0; ++index)
+-            if (IsGamepadAvailable(index))
++            if (IsGamepadAvailable(index) && matchesWantedPad(GetGamepadName(index)))
+                 gamepad = index;
+         if (gamepad < 0)
++        {
++            warnNoMatchingPad();
+             return false;
++        }
++        static bool opened = false;
++        if (!opened)
++        {
++            opened = true;
++            std::cerr << "[pad] gamepad: " << GetGamepadName(gamepad) << std::endl;
++        }
+         static constexpr std::pair<int, uint16_t> kButtons[] = {
+             {GAMEPAD_BUTTON_LEFT_FACE_UP, PAD_UP}, {GAMEPAD_BUTTON_LEFT_FACE_DOWN, PAD_DOWN},
+             {GAMEPAD_BUTTON_LEFT_FACE_LEFT, PAD_LEFT}, {GAMEPAD_BUTTON_LEFT_FACE_RIGHT, PAD_RIGHT},
+-- 
+2.54.0.windows.1
+

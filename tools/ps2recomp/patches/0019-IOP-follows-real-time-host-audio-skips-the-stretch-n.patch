@@ -1,0 +1,91 @@
+From fbba1960bffddd528295eaf7cf11470de7818696 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Tue, 3 Nov 2026 12:59:08 +0300
+Subject: [PATCH 19/19] IOP follows real time, host audio skips the stretch
+ near full speed
+
+What the EE charges says little about time, and the SPU2 plays whatever the
+IOP runs. The time stretch re-spliced clean sound even at tempo 1, garbling it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ps2xRuntime/src/lib/host_audio.cpp  | 21 +++++++++++++++++++--
+ ps2xRuntime/src/lib/ps2_runtime.cpp | 23 +++++++++++++++++++++++
+ 2 files changed, 42 insertions(+), 2 deletions(-)
+
+diff --git a/ps2xRuntime/src/lib/host_audio.cpp b/ps2xRuntime/src/lib/host_audio.cpp
+index bdf18d9..7f94bb1 100644
+--- a/ps2xRuntime/src/lib/host_audio.cpp
++++ b/ps2xRuntime/src/lib/host_audio.cpp
+@@ -20,6 +20,7 @@ namespace
+     // VSync, when the EE reaches the VBlank, a slow game leaves longer gaps between them, and
+     // a stretched segment reads 33 ms.
+     constexpr double kTargetFrames = 4800.0;
++    constexpr double kBypassBand = 0.15;
+     // Beyond this the queue is cut back to the target (after a stall or a state load).
+     constexpr size_t kMaxFrames = 4u * 4800u;
+     // A queue empty this long (a pause, a state load, a long stall) is refilled to the target
+@@ -141,8 +142,24 @@ namespace
+         state.stats.rate = tempo;
+         const size_t ready = state.stretched.size() / 2u - state.played;
+         if (ready < frames)
+-            state.head += state.stretch.process(state.queue.data() + state.head * 2u, available, tempo,
+-                                                state.stretched.size() / 2u + (frames - ready), state.stretched);
++        {
++            // Near full speed the sound plays untouched: the stretch re-splices it every few
++            // milliseconds whatever the tempo, which garbles voices. It only takes over when
++            // the producer really falls behind or runs ahead.
++            if (std::abs(tempo - 1.0) < kBypassBand)
++            {
++                const size_t copied = std::min<size_t>(frames - ready, available);
++                const int16_t *from = state.queue.data() + state.head * 2u;
++                state.stretched.insert(state.stretched.end(), from, from + copied * 2u);
++                state.head += copied;
++                state.stretch.reset();
++            }
++            else
++            {
++                state.head += state.stretch.process(state.queue.data() + state.head * 2u, available, tempo,
++                                                    state.stretched.size() / 2u + (frames - ready), state.stretched);
++            }
++        }
+         const int16_t *in = state.stretched.data() + state.played * 2u;
+         const size_t playable = std::min<size_t>(frames, state.stretched.size() / 2u - state.played);
+         const int volume = std::clamp(ps2x::hostSettings().volume, 0, 100);
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 3e973c2..9556b94 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -742,6 +742,29 @@ void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransf
+ 
+ void PS2Runtime::advanceIopEeCycles(uint64_t eeCycles) noexcept
+ {
++    // Generated code charges a fixed 32 cycles per backward branch, so what the EE charges says
++    // little about time: a guest spinning for a VBlank charges several times the EE's clock
++    // (Cold Winter: about 6x), a heavy frame less than the clock. The SPU2 plays whatever the
++    // IOP runs, so outside replays (BDR_DETERMINISTIC, on cycles alone) the IOP follows real
++    // time, with up to 250 ms of catching up after a stall.
++    static const bool deterministic = []
++    {
++        const char *text = std::getenv("BDR_DETERMINISTIC");
++        return text && *text && *text != '0';
++    }();
++    if (!deterministic)
++    {
++        constexpr uint64_t kCyclesPerSecond = 294912000ull;
++        constexpr uint64_t kMaxCatchUp = kCyclesPerSecond / 4u;
++        static auto s_last = std::chrono::steady_clock::now();
++        static uint64_t s_allowance = 0u;
++        const auto now = std::chrono::steady_clock::now();
++        const uint64_t elapsedNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - s_last).count());
++        s_last = now;
++        s_allowance = std::min(s_allowance + (std::min<uint64_t>(elapsedNs, 1000000000ull) * kCyclesPerSecond) / 1000000000ull, kMaxCatchUp);
++        eeCycles = s_allowance;
++        s_allowance = 0u;
++    }
+     m_iopSubsystem->runEeCycles(eeCycles);
+ }
+ 
+-- 
+2.54.0.windows.1
+

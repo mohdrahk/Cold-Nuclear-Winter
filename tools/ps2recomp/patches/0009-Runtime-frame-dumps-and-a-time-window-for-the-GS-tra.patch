@@ -1,0 +1,94 @@
+From aa170733108bab9c7ad299483d41d19acf7a619a Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Sat, 31 Oct 2026 13:47:45 +0300
+Subject: [PATCH] Runtime: frame dumps and a time window for the GS trace
+
+PS2X_DUMP_FRAMES_DIR saves every PS2X_DUMP_FRAMES_EVERY-th (default 100)
+uploaded frame as PNG, alpha opaque, for headless runs where capturing the
+window gives nothing. PS2X_TRACE_GS_AT=<seconds> makes BDR_TRACE_GS trace
+PS2X_TRACE_GS_COUNT (default 4000) primitives from that time instead of the
+first 128.
+---
+ ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp | 21 +++++++++++++++++--
+ ps2xRuntime/src/lib/ps2_runtime.cpp       | 25 +++++++++++++++++++++++
+ 2 files changed, 44 insertions(+), 2 deletions(-)
+
+diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+index 8e529e6..f362943 100644
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+@@ -1125,9 +1125,26 @@ void GSCpuBackend::LogPrimitive(const GSPrimitiveBatch &batch)
+             return enabled;
+         }())
+     {
++        // PS2X_TRACE_GS_AT=<seconds>: trace PS2X_TRACE_GS_COUNT (default
++        // 4000) primitives from that many seconds after the first one, instead
++        // of the first 128.
++        static const double s_traceAt = []
++        {
++            const char *at = std::getenv("PS2X_TRACE_GS_AT");
++            return at ? std::strtod(at, nullptr) : -1.0;
++        }();
++        static const uint32_t s_traceCount = []
++        {
++            const char *count = std::getenv("PS2X_TRACE_GS_COUNT");
++            const long value = count ? std::strtol(count, nullptr, 10) : 0;
++            return value > 0 ? static_cast<uint32_t>(value) : 4000u;
++        }();
++        static const auto s_traceStart = std::chrono::steady_clock::now();
++        const bool inWindow = s_traceAt < 0.0 ||
++                              std::chrono::duration<double>(std::chrono::steady_clock::now() - s_traceStart).count() >= s_traceAt;
+         static std::atomic<uint32_t> traceCount{0u};
+-        const uint32_t index = traceCount.fetch_add(1u, std::memory_order_relaxed);
+-        if (index < 128u)
++        const uint32_t index = inWindow ? traceCount.fetch_add(1u, std::memory_order_relaxed) : ~0u;
++        if (index < (s_traceAt < 0.0 ? 128u : s_traceCount))
+         {
+             std::ostringstream line;
+             line << "[bdr:gs:primitive] idx=" << index
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 0c39636..74708c0 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -35,6 +35,8 @@
+ #include <fstream>
+ #include <algorithm>
+ #include <array>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ #include <chrono>
+@@ -516,6 +518,29 @@ static Texture2D UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth,
+     {
+         EnsureFrameTexture(tex, width, height);
+         UpdateTexture(tex, s_scratch.data());
++
++        // PS2X_DUMP_FRAMES_DIR=<dir>: save every PS2X_DUMP_FRAMES_EVERY-th
++        // (default 100) uploaded frame there as frame_NNNNNN.png, with alpha
++        // forced opaque (the GS alpha is not display alpha). For headless
++        // runs, where capturing the window gives nothing.
++        static const char *s_dumpDir = std::getenv("PS2X_DUMP_FRAMES_DIR");
++        static const uint32_t s_dumpEvery = []
++        {
++            const char *every = std::getenv("PS2X_DUMP_FRAMES_EVERY");
++            const long value = every ? std::strtol(every, nullptr, 10) : 0;
++            return value > 0 ? static_cast<uint32_t>(value) : 100u;
++        }();
++        static uint32_t s_dumpCounter = 0u;
++        if (s_dumpDir && *s_dumpDir && (s_dumpCounter++ % s_dumpEvery) == 0u)
++        {
++            std::vector<uint8_t> pixels(s_scratch.begin(), s_scratch.begin() + size_t(width) * height * 4u);
++            for (size_t i = 3; i < pixels.size(); i += 4)
++                pixels[i] = 0xFF;
++            Image image{pixels.data(), int(width), int(height), 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
++            char path[1024];
++            std::snprintf(path, sizeof path, "%s/frame_%06u.png", s_dumpDir, s_dumpCounter - 1u);
++            ExportImage(image, path);
++        }
+     }
+     outWidth = width;
+     outHeight = height;
+-- 
+2.54.0.windows.1
+

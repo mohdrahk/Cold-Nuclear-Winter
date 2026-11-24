@@ -1,0 +1,80 @@
+From 0358b34a4f0769138f6dc07f20ee6293b4c5cb25 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Fri, 6 Nov 2026 22:01:33 +0300
+Subject: [PATCH 41/42] vu programs: let a game library supply the compiled
+ routine table
+
+ps2x_set_vu_programs() replaces the table find() searches, so a release exe
+built without recordings can use routines compiled into game.dll at first start.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ps2xRuntime/src/lib/vu/ps2_vu1_program.cpp | 26 ++++++++++++++++++++--
+ ps2xRuntime/src/lib/vu/ps2_vu1_program.h   |  3 +++
+ 2 files changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_program.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_program.cpp
+index 1372fcf..d08f43b 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_program.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_program.cpp
+@@ -63,6 +63,20 @@ void forgetRoutines()
+     g_epoch.fetch_add(1u, std::memory_order_relaxed);
+ }
+ 
++namespace
++{
++// The table find() searches: the one built into the runtime, or one a game library supplies.
++const Entry *g_entriesBegin = std::begin(kEntries);
++const Entry *g_entriesEnd = std::end(kEntries) - 1;
++}
++
++void setEntries(const Entry *begin, const Entry *end)
++{
++    g_entriesBegin = begin;
++    g_entriesEnd = end;
++    forgetRoutines();
++}
++
+ namespace
+ {
+ // find's search, apart so that a cache hit needs no stack frame.
+@@ -75,8 +89,8 @@ Routine search(CacheSlot &slot, const uint8_t *code, uint32_t codeSize, uint32_t
+                uint64_t epoch, Unit unit)
+ {
+     Routine routine = nullptr;
+-    const Entry *const begin = std::begin(kEntries);
+-    const Entry *const end = std::end(kEntries) - 1;
++    const Entry *const begin = g_entriesBegin;
++    const Entry *const end = g_entriesEnd;
+     const Entry *entry = std::lower_bound(begin, end, pc,
+                                           [](const Entry &candidate, uint32_t value) { return candidate.pc < value; });
+     for (; entry != end && entry->pc == pc; ++entry)
+@@ -566,3 +580,11 @@ bool run(VU1Interpreter &vu, const uint8_t *code, uint32_t codeSize, uint64_t bu
+     }
+ }
+ }
++
++// For a game library built apart from the runtime (the release layout): its compiled routines,
++// `count` entries sorted by entry PC. Call before the first VU program runs.
++extern "C" void ps2x_set_vu_programs(const void *entries, unsigned count)
++{
++    const auto *begin = static_cast<const ps2_vu_program::Entry *>(entries);
++    ps2_vu_program::setEntries(begin, begin + count);
++}
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_program.h b/ps2xRuntime/src/lib/vu/ps2_vu1_program.h
+index 5a68c6d..e23ec35 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_program.h
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_program.h
+@@ -80,6 +80,9 @@ Routine find(const uint8_t *code, uint32_t codeSize, uint32_t pc, uint64_t gener
+ // interpreter or memory can repeat; a VU1 reset starts the answers over.
+ void forgetRoutines();
+ 
++// Replaces the compiled routines find() searches with [begin, end), sorted by entry PC.
++void setEntries(const Entry *begin, const Entry *end);
++
+ // With PS2_VU_PROGRAM_PROFILE set, save the microcode image and entry of a
+ // routine that has no compiled version, for compile_vu_programs.py.
+ void recordMissing(const uint8_t *code, uint32_t codeSize, uint32_t pc);
+-- 
+2.54.0.windows.1
+

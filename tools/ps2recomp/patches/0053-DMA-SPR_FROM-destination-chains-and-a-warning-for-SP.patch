@@ -1,0 +1,84 @@
+From 63c8995afc59a3df2a5b8b3f87162f97ffd78caa Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Mon, 23 Nov 2026 00:45:36 +0300
+Subject: [PATCH] DMA: SPR_FROM destination chains, and a warning for SPR modes
+ still dropped
+
+fromSPR in chain mode (CHCR 0x104) was not handled, so the transfer was dropped without a word.
+MathEngine Karma's PS2 solver starts the channel this way. Each DMAtag is now read from the
+scratchpad at SADR and its QWC quadwords go to the tag's address; CNT and CNTS continue, END or
+IRQ with TIE stops. Modes still not handled (interleave) print one warning each.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ps2xRuntime/src/lib/ps2_memory.cpp | 46 +++++++++++++++++++++++++++++-
+ 1 file changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+index 1d9074f..02381cd 100644
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -1665,8 +1665,18 @@ bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
+         return false;
+     const bool fromScratchpad = channelBase == kSprFromChannel;
+     const uint32_t mode = (chcr >> 2u) & 3u;
+-    if (mode != 0u && (mode != 1u || fromScratchpad))
++    if (mode != 0u && mode != 1u)
++    {
++        static uint32_t s_reported = 0u;
++        const uint32_t bit = 1u << (mode + (fromScratchpad ? 0u : 4u));
++        if ((s_reported & bit) == 0u)
++        {
++            s_reported |= bit;
++            std::fprintf(stderr, "[dma] %s chcr 0x%08x: mode %u not handled, transfer dropped\n",
++                         fromScratchpad ? "fromSPR" : "toSPR", chcr, mode);
++        }
+         return false;
++    }
+ 
+     uint32_t &madr = m_ioRegisters[channelBase + 0x10u];
+     uint32_t &qwc = m_ioRegisters[channelBase + 0x20u];
+@@ -1700,6 +1710,40 @@ bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
+         if (!copyPayload())
+             return false;
+     }
++    else if (fromScratchpad)
++    {
++        // SPR_FROM destination chain: each DMAtag is read from the scratchpad at SADR (ID in bits
++        // 28-30, QWC in bits 0-15, the destination address in the second word), and the QWC
++        // quadwords after it go to that address. CNTS (0) and CNT (1) continue, END (7) stops,
++        // as does a tag with IRQ set while TIE is on. MathEngine Karma's PS2 solver
++        // (keaFunctions_PS2, keaMatrix_ps2smalldense) starts the channel this way (CHCR 0x104),
++        // and the transfers were dropped.
++        bool finished = false;
++        if ((qwc & 0xFFFFu) != 0u && !copyPayload())
++            return false;
++        for (int guard = 0; !finished && guard < 4096; ++guard)
++        {
++            const uint32_t at = sadr & 0x3FF0u;
++            uint32_t tag[2];
++            std::memcpy(tag, m_scratchpad + at, sizeof(tag));
++            sadr = (at + 16u) & (PS2_SCRATCHPAD_SIZE - 1u);
++            chcr = (chcr & 0xFFFFu) | (tag[0] & 0xFFFF0000u);
++            qwc = tag[0] & 0xFFFFu;
++            madr = tag[1] & 0x7FFFFFF0u;
++            const uint32_t id = (tag[0] >> 28) & 7u;
++            finished = id == 7u || ((tag[0] & 0x80000000u) != 0u && (chcr & 0x80u) != 0u);
++            if (id != 0u && id != 1u && id != 7u)
++            {
++                std::fprintf(stderr, "[dma] fromSPR chain: tag id %u at SPR 0x%04x not valid here\n", id, at);
++                finished = true;
++            }
++            if (!copyPayload())
++                return false;
++        }
++        if (!finished)
++            return false;
++        m_ioRegisters[channelBase] = chcr;
++    }
+     else
+     {
+         // SPR_TO source chains, used by libmpeg to gather reference macroblocks.
+-- 
+2.54.0.windows.1
+

@@ -1,0 +1,35 @@
+From 711b51b9f92fea243284d97034a42c59ee4c6717 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Wed, 4 Nov 2026 17:30:55 +0300
+Subject: [PATCH] IOP: RWA thread-switch trace
+
+---
+ ps2xIOP/src/emulator/core/iop_kernel.cpp | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/ps2xIOP/src/emulator/core/iop_kernel.cpp b/ps2xIOP/src/emulator/core/iop_kernel.cpp
+index 70c2ceb..0ca2721 100644
+--- a/ps2xIOP/src/emulator/core/iop_kernel.cpp
++++ b/ps2xIOP/src/emulator/core/iop_kernel.cpp
+@@ -937,6 +937,18 @@ namespace ps2x::iop::detail
+         next->state = IopThreadState::Running;
+         next->cpu.stopped = false;
+         next->cpu.yielded = false;
++        if (const char *trace = std::getenv("PS2X_IOP_TRACE_SPU"))
++        {
++            if (trace[0] != '\0' && trace[0] != '0')
++            {
++                const bool rwa = (next->entry >= 0x66000u && next->entry < 0x8f200u) ||
++                                 (next->cpu.pc >= 0x66000u && next->cpu.pc < 0x8f200u);
++                static unsigned s_rwaSwitches = 0u;
++                if (rwa && s_rwaSwitches++ < 50u)
++                    std::fprintf(stderr, "[sched rwa] id %d entry %08x prio %u pc %08x\n", next->id, next->entry,
++                                 next->priority, next->cpu.pc);
++            }
++        }
+         return next;
+     }
+ 
+-- 
+2.54.0.windows.1
+

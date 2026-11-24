@@ -1,0 +1,30 @@
+From 43c4a64b508e247324c3419cf52920a404ec4e1c Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Wed, 4 Nov 2026 17:29:32 +0300
+Subject: [PATCH] IOP: probe imports around the RWA wake stub
+
+---
+ ps2xIOP/src/emulator/iop_emulator.cpp | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
+index d143def..fdc627f 100644
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -413,6 +413,13 @@ namespace ps2x::iop::detail
+         ImportDisposition dispatchImport(const IopImportCall &call, CpuState &cpu)
+         {
+             const uint32_t a0 = cpu.gpr[4];
++            if (traceSpu && (cpu.pc >= 0x15280u && cpu.pc < 0x152c0u))
++            {
++                static unsigned s_wake = 0u;
++                if (s_wake++ < 20u)
++                    std::fprintf(stderr, "[wake import] %s:%u pc=%08x ra=%08x a0=%08x\n", call.library.c_str(),
++                                 call.ordinal, cpu.pc, cpu.gpr[31], cpu.gpr[4]);
++            }
+             if (traceSpu && iequals(call.library, "libsd") &&
+                 (call.ordinal == 17u || call.ordinal == 19u || call.ordinal == 28u) &&
+                 traceSpuImports++ < 96u)
+-- 
+2.54.0.windows.1
+

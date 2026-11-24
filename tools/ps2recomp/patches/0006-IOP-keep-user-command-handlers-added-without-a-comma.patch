@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Fri, 30 Oct 2026 22:22:25 +0300
+Subject: [PATCH] IOP: keep user command handlers added without a command
+ buffer table
+
+Cold Winter's RTFSDVD and Bink IOP modules add handlers for user commands 4
+and 6 with no sceSifSetCmdBuffer table that holds them. They were dropped, so
+RtFS read completions never reached the EE and loading stalled. Keep such
+handlers in the bridge and look them up there.
+---
+ ps2xIOP/src/emulator/services/iop_rpc.cpp | 26 ++++++++++++++++++++---
+ ps2xIOP/src/emulator/services/iop_rpc.h   |  2 ++
+ 2 files changed, 25 insertions(+), 3 deletions(-)
+
+diff --git a/ps2xIOP/src/emulator/services/iop_rpc.cpp b/ps2xIOP/src/emulator/services/iop_rpc.cpp
+index 2754f31..87a6965 100644
+--- a/ps2xIOP/src/emulator/services/iop_rpc.cpp
++++ b/ps2xIOP/src/emulator/services/iop_rpc.cpp
+@@ -38,6 +38,7 @@ namespace ps2x::iop::detail
+         m_systemCmdTable = 0u;
+         m_systemCmdCount = 0u;
+         m_systemCmdHandlers.clear();
++        m_userCmdHandlers.clear();
+         m_cmdHandlerGp.clear();
+         m_reportedCmdIds.clear();
+         m_cmdReceiveBuffer = 0u;
+@@ -68,7 +69,15 @@ namespace ps2x::iop::detail
+             stride = kSysCmdHandlerEntrySize;
+         }
+         if (table == 0u || index >= count)
+-            return false;
++        {
++            if ((cid & kSystemCmdBit) != 0u)
++                return false;
++            const auto kept = m_userCmdHandlers.find(index);
++            if (kept == m_userCmdHandlers.end())
++                return false;
++            handler = kept->second;
++            return true;
++        }
+         const uint32_t entry = table + index * stride;
+         handler.function = m_memory.read32(entry);
+         handler.argument = m_memory.read32(entry + 4u);
+@@ -96,9 +105,19 @@ namespace ps2x::iop::detail
+             stride = kSysCmdHandlerEntrySize;
+         }
+         // sifcmd indexes the table without a bound check; a table that is
+-        // missing or too small would be overwritten past its end.
++        // missing or too small would be overwritten past its end. Cold Winter's
++        // modules (RTFSDVD, Bink) add user command handlers without giving a
++        // table that holds them, so those are kept here instead.
+         if (table == 0u || index >= count)
+-            return false;
++        {
++            if ((cid & kSystemCmdBit) != 0u)
++                return false;
++            if (handler.function == 0u)
++                m_userCmdHandlers.erase(index);
++            else
++                m_userCmdHandlers[index] = handler;
++            return true;
++        }
+         const uint32_t entry = table + index * stride;
+         m_memory.write32(entry, handler.function);
+         m_memory.write32(entry + 4u, handler.argument);
+@@ -515,6 +534,7 @@ namespace ps2x::iop::detail
+         archive.value(m_systemCmdTable);
+         archive.value(m_systemCmdCount);
+         archive.podMap(m_systemCmdHandlers);
++        archive.podMap(m_userCmdHandlers);
+         archive.podMap(m_cmdHandlerGp);
+         archive.value(m_cmdReceiveBuffer);
+         archive.optional(m_pendingDmaCallback);
+diff --git a/ps2xIOP/src/emulator/services/iop_rpc.h b/ps2xIOP/src/emulator/services/iop_rpc.h
+index 0f292ec..e928aaa 100644
+--- a/ps2xIOP/src/emulator/services/iop_rpc.h
++++ b/ps2xIOP/src/emulator/services/iop_rpc.h
+@@ -119,6 +119,8 @@ namespace ps2x::iop::detail
+         uint32_t m_systemCmdTable = 0u;
+         uint32_t m_systemCmdCount = 0u;
+         std::unordered_map<uint32_t, CmdHandler> m_systemCmdHandlers;
++        // User command handlers added with no sceSifSetCmdBuffer table to hold them.
++        std::unordered_map<uint32_t, CmdHandler> m_userCmdHandlers;
+         std::unordered_map<uint32_t, uint32_t> m_cmdHandlerGp;
+         std::set<uint32_t> m_reportedCmdIds;
+         uint32_t m_cmdReceiveBuffer = 0u;

@@ -1,0 +1,122 @@
+From 29068b16da94f5019f45b13cd4f8492d43d3988f Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Sat, 31 Oct 2026 13:19:45 +0300
+Subject: [PATCH] Runtime: option to keep runtime RAM below the image; EE-style
+ top-of-RAM stack
+
+setReserveBelowImage(true) before loadELF moves the runtime's pools, heap and
+callback stacks below an image linked at 0x00100000 even when the image does
+not reach the top of RAM. In that layout SetupThread(stack -1) puts the stack
+in the last stack_size bytes of RAM with sp at the top, as the EE kernel does,
+so SetupHeap(-1) ends the game heap at the stack's base.
+---
+ ps2xRuntime/include/ps2_runtime.h             |  6 +++++
+ .../src/lib/Kernel/Syscalls/System.cpp        | 27 ++++++++++++++++---
+ ps2xRuntime/src/lib/ps2_runtime.cpp           |  2 +-
+ 3 files changed, 31 insertions(+), 4 deletions(-)
+
+diff --git a/ps2xRuntime/include/ps2_runtime.h b/ps2xRuntime/include/ps2_runtime.h
+index f411640..6977978 100644
+--- a/ps2xRuntime/include/ps2_runtime.h
++++ b/ps2xRuntime/include/ps2_runtime.h
+@@ -298,6 +298,11 @@ public:
+     bool initialize(const char *title = "PS2 Game");
+     bool syncCoreSubsystems();
+     bool loadELF(const std::string &elfPath);
++    // Before loadELF: keep the runtime's own guest RAM (pools, heap, callback
++    // stacks) below an image linked at 0x00100000 even when the image does
++    // not reach the top of RAM, so the game's heap runs up to its stack as on
++    // the EE kernel.
++    void setReserveBelowImage(bool reserve) { m_forceReservedBelowImage = reserve; }
+ 
+     // Optional bounds and observations for a run. Zero durations disable the
+     // corresponding feature; an empty dump directory disables frame dumps.
+@@ -574,6 +579,7 @@ private:
+     uint32_t m_guestHeapLimit = PS2_RAM_SIZE;
+     uint32_t m_guestHeapSuggestedBase = 0x00100000u;
+     bool m_guestHeapConfigured = false;
++    bool m_forceReservedBelowImage = false;
+     uint32_t m_asyncCallbackStackFloor = 0x01F00000u;
+     uint32_t m_asyncCallbackStackTop = PS2_RAM_SIZE;
+ 
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp b/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp
+index 2fe488c..296edb7 100644
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp
+@@ -490,6 +490,10 @@ namespace ps2_syscalls
+         setReturnS32(ctx, 0);
+     }
+ 
++    // Base of the stack SetupThread set up, for SetupHeap(size -1) when the
++    // scheduler has no current thread to read it from (crt0 runs before one).
++    static uint32_t g_setupThreadStackBase = 0u;
++
+     // 0x3C SetupThread
+     // args: $a0 = gp, $a1 = stack, $a2 = stack_size, $a3 = args, $t0 = root_func
+     void SetupThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+@@ -542,16 +546,29 @@ namespace ps2_syscalls
+             }
+         }
+ 
++        if (stack == 0xFFFFFFFFu && stackSizeSigned > 0 && runtimeReservedBelowImage())
++        {
++            // As in the EE kernel: the stack is the last stack_size bytes of
++            // RAM and sp starts at its top. SetupHeap with size -1 then ends
++            // the heap at its base. Only when the runtime's callback stacks
++            // are below the image; otherwise they use the top of RAM.
++            initialStack = PS2_RAM_SIZE - stackSize;
++            sp = PS2_RAM_SIZE - 0x10u;
++        }
+         sp &= ~0xFu;
+         if (stack == 0xFFFFFFFFu)
+         {
+-            initialStack = sp;
++            if (initialStack == 0u)
++            {
++                initialStack = sp;
++            }
+         }
+         else if (stack != 0u)
+         {
+             initialStack = stack;
+         }
+ 
++        g_setupThreadStackBase = initialStack;
+         scheduler.setupCurrentThread(initialStack, stackSize, getRegU32(ctx, 28));
+         setReturnU32(ctx, sp);
+     }
+@@ -579,12 +596,16 @@ namespace ps2_syscalls
+             {
+                 EeScheduler &scheduler = runtime->eeScheduler();
+                 const GuestThread *thread = scheduler.thread(scheduler.currentThreadId());
+-                if (thread && thread->stack > heapBase && thread->stack <= PS2_RAM_SIZE)
++                const uint32_t stackBase = g_setupThreadStackBase != 0u ? g_setupThreadStackBase
++                                           : (thread ? thread->stack : 0u);
++                if (stackBase > heapBase && stackBase <= PS2_RAM_SIZE)
+                 {
+-                    heapEnd = thread->stack;
++                    heapEnd = stackBase;
+                 }
+             }
+             g_ee_kernel_heap_end = static_cast<uint32_t>(heapEnd);
++            std::cerr << "[SetupHeap] game heap 0x" << std::hex << heapBase << "-0x" << g_ee_kernel_heap_end
++                      << " (runtime RAM below the image)" << std::dec << std::endl;
+             setReturnU32(ctx, heapBase);
+             return;
+         }
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index a711dee..0c39636 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1077,7 +1077,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+     // An image reaching past kGuestHeapHardLimit would share the runtime's RAM
+     // at the end of memory with its own .bss, heap and stack. Move that RAM
+     // below the image when the image leaves EE user RAM under 0x00100000 free.
+-    const bool reservedBelowImage = maxLoadedRdramEnd > kGuestHeapHardLimit &&
++    const bool reservedBelowImage = (m_forceReservedBelowImage || maxLoadedRdramEnd > kGuestHeapHardLimit) &&
+                                     minLoadedRdramStart >= kLowReservedEnd;
+     g_runtime_reserved_base.store(reservedBelowImage ? kRuntimeReservedLowBase : kRuntimeReservedHighBase,
+                                   std::memory_order_relaxed);
+-- 
+2.54.0.windows.1
+

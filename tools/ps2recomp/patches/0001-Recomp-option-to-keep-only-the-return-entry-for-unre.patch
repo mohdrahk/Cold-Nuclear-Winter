@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Sat, 24 Oct 2026 16:48:46 +0000
+Subject: [PATCH 1/5] Recomp: option to keep only the return entry for
+ unresolved JALR
+
+An unresolved JALR makes every instruction of its function a resumable
+entry, as an unresolved JR does. A JALR is a call, so the return address
+(always queued) is the only point the runtime can resume at.
+general.jalr_fallback_entries = false keeps just that entry. The default
+stays true, so the current behaviour and its tests are unchanged.
+---
+ ps2xRecomp/include/ps2recomp/code_generator.h        |  2 ++
+ ps2xRecomp/include/ps2recomp/control_flow_analyzer.h |  4 +++-
+ ps2xRecomp/include/ps2recomp/types.h                 |  4 ++++
+ ps2xRecomp/src/lib/code_generator.cpp                |  7 ++++++-
+ ps2xRecomp/src/lib/config_manager.cpp                |  2 ++
+ ps2xRecomp/src/lib/control_flow_analyzer.cpp         | 10 ++++++++--
+ ps2xRecomp/src/lib/ps2_recompiler.cpp                |  1 +
+ 7 files changed, 26 insertions(+), 4 deletions(-)
+
+diff --git a/ps2xRecomp/include/ps2recomp/code_generator.h b/ps2xRecomp/include/ps2recomp/code_generator.h
+index 1bdf0f6..5775a0d 100644
+--- a/ps2xRecomp/include/ps2recomp/code_generator.h
++++ b/ps2xRecomp/include/ps2recomp/code_generator.h
+@@ -54,6 +54,7 @@ namespace ps2recomp
+         void setConfiguredJumpTables(const std::vector<JumpTable> &jumpTables);
+         void setResumeEntryTargets(const std::unordered_map<uint32_t, std::vector<uint32_t>> &resumeTargetsByOwner);
+         void setEmitInstructionComments(bool emitInstructionComments);
++        void setJalrFallbackEntries(bool jalrFallbackEntries);
+         void setReporter(RecompilerReporter *reporter);
+ 
+         AnalysisResult collectInternalBranchTargets(const Function &function,
+@@ -69,6 +70,7 @@ namespace ps2recomp
+         const std::vector<Section>& m_sections;
+         BootstrapInfo m_bootstrapInfo;
+         bool m_emitInstructionComments = true;
++        bool m_jalrFallbackEntries = true;
+         RecompilerReporter *m_reporter = nullptr;
+         std::string m_currentFunctionName;
+ 
+diff --git a/ps2xRecomp/include/ps2recomp/control_flow_analyzer.h b/ps2xRecomp/include/ps2recomp/control_flow_analyzer.h
+index d932e5e..8424153 100644
+--- a/ps2xRecomp/include/ps2recomp/control_flow_analyzer.h
++++ b/ps2xRecomp/include/ps2recomp/control_flow_analyzer.h
+@@ -27,7 +27,8 @@ namespace ps2recomp
+     public:
+         ControlFlowAnalyzer(const std::vector<Section> &sections,
+                             const std::unordered_map<uint32_t, std::vector<uint32_t>> &configuredJumpTableTargetsByAddress,
+-                            RecompilerReporter *reporter);
++                            RecompilerReporter *reporter,
++                            bool jalrFallbackEntries = true);
+ 
+         ControlFlowAnalysisResult analyze(const Function &function,
+                                           const std::vector<Instruction> &instructions,
+@@ -37,6 +38,7 @@ namespace ps2recomp
+         const std::vector<Section> &m_sections;
+         const std::unordered_map<uint32_t, std::vector<uint32_t>> &m_configJumpTableTargetsByAddress;
+         RecompilerReporter *m_reporter = nullptr;
++        bool m_jalrFallbackEntries = true;
+     };
+ }
+ 
+diff --git a/ps2xRecomp/include/ps2recomp/types.h b/ps2xRecomp/include/ps2recomp/types.h
+index 9bd687d..3908e46 100644
+--- a/ps2xRecomp/include/ps2recomp/types.h
++++ b/ps2xRecomp/include/ps2recomp/types.h
+@@ -184,6 +184,10 @@ namespace ps2recomp
+         bool patchSyscalls = false;
+         bool patchCop0 = true;
+         bool patchCache = true;
++        // Unresolved JALR promotes every instruction of its function to a
++        // resumable entry. A JALR is a call: only its return address needs an
++        // entry, which is always added. false keeps just that one.
++        bool jalrFallbackEntries = true;
+         std::vector<std::string> skipFunctions;
+         std::unordered_map<uint32_t, std::string> patches;
+         std::vector<std::string> stubImplementations;
+diff --git a/ps2xRecomp/src/lib/code_generator.cpp b/ps2xRecomp/src/lib/code_generator.cpp
+index 68b0984..e99e62a 100644
+--- a/ps2xRecomp/src/lib/code_generator.cpp
++++ b/ps2xRecomp/src/lib/code_generator.cpp
+@@ -120,6 +120,11 @@ namespace ps2recomp
+         m_relocationCallNames = callNames;
+     }
+ 
++    void CodeGenerator::setJalrFallbackEntries(bool jalrFallbackEntries)
++    {
++        m_jalrFallbackEntries = jalrFallbackEntries;
++    }
++
+     void CodeGenerator::setConfiguredJumpTables(const std::vector<JumpTable> &jumpTables)
+     {
+         m_configJumpTableTargetsByAddress.clear();
+@@ -266,7 +271,7 @@ namespace ps2recomp
+     CodeGenerator::AnalysisResult CodeGenerator::collectInternalBranchTargets(
+         const Function &function, const std::vector<Instruction> &instructions, const std::vector<Function> *allFunctions)
+     {
+-        ControlFlowAnalyzer analyzer(m_sections, m_configJumpTableTargetsByAddress, m_reporter);
++        ControlFlowAnalyzer analyzer(m_sections, m_configJumpTableTargetsByAddress, m_reporter, m_jalrFallbackEntries);
+         return analyzer.analyze(function, instructions, allFunctions);
+     }
+ 
+diff --git a/ps2xRecomp/src/lib/config_manager.cpp b/ps2xRecomp/src/lib/config_manager.cpp
+index 97dc2dd..9dfbbb5 100644
+--- a/ps2xRecomp/src/lib/config_manager.cpp
++++ b/ps2xRecomp/src/lib/config_manager.cpp
+@@ -64,6 +64,7 @@ namespace ps2recomp
+             config.patchSyscalls = toml::find_or<bool>(general, "patch_syscalls", config.patchSyscalls);
+             config.patchCop0 = toml::find_or<bool>(general, "patch_cop0", config.patchCop0);
+             config.patchCache = toml::find_or<bool>(general, "patch_cache", config.patchCache);
++            config.jalrFallbackEntries = toml::find_or<bool>(general, "jalr_fallback_entries", config.jalrFallbackEntries);
+ 
+             if (general.contains("stubs") && general.at("stubs").is_array())
+             {
+@@ -295,6 +296,7 @@ namespace ps2recomp
+         general["patch_syscalls"] = config.patchSyscalls;
+         general["patch_cop0"] = config.patchCop0;
+         general["patch_cache"] = config.patchCache;
++        general["jalr_fallback_entries"] = config.jalrFallbackEntries;
+         general["skip"] = config.skipFunctions;
+         general["stubs"] = config.stubImplementations;
+         general["entry_points"] = config.entryPointHints;
+diff --git a/ps2xRecomp/src/lib/control_flow_analyzer.cpp b/ps2xRecomp/src/lib/control_flow_analyzer.cpp
+index ed7578d..688f926 100644
+--- a/ps2xRecomp/src/lib/control_flow_analyzer.cpp
++++ b/ps2xRecomp/src/lib/control_flow_analyzer.cpp
+@@ -12,10 +12,12 @@ namespace ps2recomp
+     ControlFlowAnalyzer::ControlFlowAnalyzer(
+         const std::vector<Section> &sections,
+         const std::unordered_map<uint32_t, std::vector<uint32_t>> &configuredJumpTableTargetsByAddress,
+-        RecompilerReporter *reporter)
++        RecompilerReporter *reporter,
++        bool jalrFallbackEntries)
+         : m_sections(sections),
+           m_configJumpTableTargetsByAddress(configuredJumpTableTargetsByAddress),
+-          m_reporter(reporter)
++          m_reporter(reporter),
++          m_jalrFallbackEntries(jalrFallbackEntries)
+     {
+     }
+ 
+@@ -195,6 +197,10 @@ namespace ps2recomp
+                 if (jrInst->function == SPECIAL_JALR)
+                 {
+                     queueResumeEntryTarget(jrInst->address + 8u);
++                    if (!m_jalrFallbackEntries)
++                    {
++                        continue;
++                    }
+                 }
+ 
+                 bool foundTable = false;
+diff --git a/ps2xRecomp/src/lib/ps2_recompiler.cpp b/ps2xRecomp/src/lib/ps2_recompiler.cpp
+index 8c1c7c5..d87ba25 100644
+--- a/ps2xRecomp/src/lib/ps2_recompiler.cpp
++++ b/ps2xRecomp/src/lib/ps2_recompiler.cpp
+@@ -1023,6 +1023,7 @@ namespace ps2recomp
+             m_codeGenerator->setBootstrapInfo(m_bootstrapInfo);
+             m_codeGenerator->setConfiguredJumpTables(m_config.jumpTables);
+             m_codeGenerator->setEmitInstructionComments(true);
++            m_codeGenerator->setJalrFallbackEntries(m_config.jalrFallbackEntries);
+ 
+             fs::create_directories(m_config.outputPath);
+ 

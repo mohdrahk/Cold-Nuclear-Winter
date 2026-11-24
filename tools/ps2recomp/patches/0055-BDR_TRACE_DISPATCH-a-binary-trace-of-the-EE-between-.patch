@@ -1,0 +1,240 @@
+From 3443502e4fce96db83d0a1c83c4dc2fd50db4d1e Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Mon, 23 Nov 2026 22:48:33 +0300
+Subject: [PATCH 55/55] BDR_TRACE_DISPATCH: a binary trace of the EE between
+ two cycle counts
+
+BDR_TRACE_DISPATCH=<from>,<to>,<path> writes a record for every scheduler dispatch, every queued
+interrupt, alarm or callback, every I/O register access and every IOP write into EE memory or SIF
+command while the EE's cycle count lies in [from, to) (format in runtime/dispatch_trace.h). Two
+deterministic runs give the same file; the first record where two differ says where they parted.
+This is how the timer deadline and the GS worker reads of the previous commit were found.
+
+Off, each hook is one test of a constant bool. readIORegister keeps its body as
+readIORegisterValue.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ps2xRuntime/include/runtime/dispatch_trace.h | 26 ++++++++++
+ ps2xRuntime/include/runtime/ps2_memory.h     |  2 +
+ ps2xRuntime/src/lib/Kernel/EeScheduler.cpp   | 51 ++++++++++++++++++++
+ ps2xRuntime/src/lib/ps2_iop_host.cpp         | 10 ++++
+ ps2xRuntime/src/lib/ps2_memory.cpp           | 11 +++++
+ 5 files changed, 100 insertions(+)
+ create mode 100644 ps2xRuntime/include/runtime/dispatch_trace.h
+
+diff --git a/ps2xRuntime/include/runtime/dispatch_trace.h b/ps2xRuntime/include/runtime/dispatch_trace.h
+new file mode 100644
+index 0000000..9d76009
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/dispatch_trace.h
+@@ -0,0 +1,26 @@
++#pragma once
++
++// BDR_TRACE_DISPATCH=<from>,<to>,<path>: a binary trace of what the EE did while its cycle count
++// lay in [from, to): every scheduler dispatch, every queued interrupt, alarm or callback, every
++// I/O register access and every IOP write into EE memory, with the EE cycle it happened at. Two
++// deterministic runs (BDR_DETERMINISTIC) give the same trace; the first record where two traces
++// differ says where the runs parted and what came in at a different time.
++//
++// Records are two little-endian 64-bit words: the EE cycle, then
++//   thread << 32 | pc                                             a dispatch (thread -1: invocation)
++//   0xFFFFFFFE << 32 | kind << 24 | (a0 & 0xFF) << 16 | pc & 0xFFFF  an invocation queued
++//   0xFD << 56 | access << 48 | (address & 0xFFFFFF) << 24 | value & 0xFFFFFF
++//     access 1: I/O write, 2: I/O read, 3: IOP write to EE memory (value: size << 12 | first word
++//     & 0xFFF), 4: SIF command (address: command id, value: packet size)
++
++#include <cstdint>
++
++namespace ps2x::dispatch_trace
++{
++    // Set once at start-up from the environment.
++    extern const bool g_enabled;
++
++    // Write one record if the EE's cycle count is in range. Game thread only.
++    void record(uint64_t word);
++    void io(int access, uint32_t address, uint32_t value);
++}
+diff --git a/ps2xRuntime/include/runtime/ps2_memory.h b/ps2xRuntime/include/runtime/ps2_memory.h
+index c236e5c..995707a 100644
+--- a/ps2xRuntime/include/runtime/ps2_memory.h
++++ b/ps2xRuntime/include/runtime/ps2_memory.h
+@@ -313,6 +313,8 @@ public:
+ 
+     // Hardware register interface
+     bool writeIORegister(uint32_t address, uint32_t value);
++    // readIORegister without the dispatch trace (runtime/dispatch_trace.h).
++    uint32_t readIORegisterValue(uint32_t address);
+     uint32_t readIORegister(uint32_t address);
+ 
+     // EE timers advance from the scheduler's emulated EE-cycle clock. The
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index 454fd93..4de0b55 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -12,11 +12,13 @@
+ #include "runtime/vblank_rate.h"
+ #include "runtime/host_sleep.h"
+ #include "ps2x/deterministic.h"
++#include "runtime/dispatch_trace.h"
+ 
+ #include <algorithm>
+ #include <array>
+ #include <cassert>
+ #include <cfenv>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <iostream>
+@@ -94,6 +96,28 @@ namespace
+     // time is skipped; game speed is no longer tied to real time.
+     using ps2x::deterministicTiming;
+ 
++    // BDR_TRACE_DISPATCH (runtime/dispatch_trace.h).
++    struct DispatchTrace
++    {
++        uint64_t from = 0u, to = 0u;
++        FILE *file = nullptr;
++    };
++    DispatchTrace g_dispatchTrace = []
++    {
++        DispatchTrace t;
++        if (const char *text = std::getenv("BDR_TRACE_DISPATCH"))
++        {
++            char *end = nullptr;
++            t.from = std::strtoull(text, &end, 10);
++            if (end && *end == ',')
++                t.to = std::strtoull(end + 1, &end, 10);
++            if (end && *end == ',')
++                t.file = std::fopen(end + 1, "wb");
++        }
++        return t;
++    }();
++    const EeScheduler *g_traceScheduler = nullptr;
++
+     // BDR_DISPATCH_HISTORY=1: the last 256 dispatches (thread, pc, sp, ra),
+     // printed when the scheduler reaches a pc with no generated code.
+     struct DispatchRecord
+@@ -351,9 +375,31 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
+     publishSnapshot();
+ }
+ 
++namespace ps2x::dispatch_trace
++{
++    const bool g_enabled = g_dispatchTrace.file != nullptr;
++
++    void record(uint64_t word)
++    {
++        if (!g_dispatchTrace.file || !g_traceScheduler)
++            return;
++        const uint64_t cycle = g_traceScheduler->eeCycle();
++        if (cycle < g_dispatchTrace.from || cycle >= g_dispatchTrace.to)
++            return;
++        const uint64_t rec[2] = {cycle, word};
++        std::fwrite(rec, sizeof rec, 1, g_dispatchTrace.file);
++    }
++
++    void io(int access, uint32_t address, uint32_t value)
++    {
++        record((0xFDull << 56) | (uint64_t(access & 0xFF) << 48) | (uint64_t(address & 0xFFFFFFu) << 24) | (value & 0xFFFFFFu));
++    }
++}
++
+ void EeScheduler::run()
+ {
+     assertExecutor();
++    g_traceScheduler = this;
+     ps2_wait_stats::t_gameThread = true;
+     // The EE FPU and VU0 in macro mode round toward zero (as PCSX2 does by default); games
+     // rely on it, Burnout's VU0 cosine rounds with 1.5 * 2^23 and jumped at a half turn.
+@@ -531,6 +577,8 @@ void EeScheduler::run()
+             continue;
+         }
+         PS2Runtime::RecompiledFunction function = m_runtime.lookupFunction(context.pc);
++        if (ps2x::dispatch_trace::g_enabled) [[unlikely]]
++            ps2x::dispatch_trace::record((uint64_t(uint32_t(m_currentThreadId)) << 32) | context.pc);
+ 
+         uint32_t dispatchCycles = kGuestDispatchCycles;
+         if (const ps2x::IdleCheck idle = ps2x::idleLoopAt(context.pc); idle && idle(m_rdram, context))
+@@ -1543,6 +1591,9 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
+ {
+     assertExecutor();
+     invocation.sequence = ++m_invocationSequence;
++    if (ps2x::dispatch_trace::g_enabled) [[unlikely]]
++        ps2x::dispatch_trace::record((0xFFFFFFFEull << 32) | (uint64_t(uint32_t(invocation.kind)) << 24) |
++                                     ((getRegU32(&invocation.context, 4) & 0xFFu) << 16) | (invocation.context.pc & 0xFFFFu));
+     m_pendingInvocations.push_back(std::move(invocation));
+     m_checkpointPending.store(true, std::memory_order_release);
+ }
+diff --git a/ps2xRuntime/src/lib/ps2_iop_host.cpp b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+index 5724dbb..e4a9e8e 100644
+--- a/ps2xRuntime/src/lib/ps2_iop_host.cpp
++++ b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+@@ -1,4 +1,5 @@
+ #include "ps2_iop_host.h"
++#include "runtime/dispatch_trace.h"
+ #include "runtime/gamepad_rumble.h"
+ 
+ #include "ps2_runtime.h"
+@@ -154,6 +155,13 @@ bool PS2IopHostAdapter::readGuest(uint32_t address, void *destination, size_t si
+ 
+ bool PS2IopHostAdapter::writeGuest(uint32_t address, const void *source, size_t size)
+ {
++    if (ps2x::dispatch_trace::g_enabled) [[unlikely]]
++    {
++        uint32_t first = 0u;
++        if (source && size >= 4u)
++            std::memcpy(&first, source, 4u);
++        ps2x::dispatch_trace::io(3, address, static_cast<uint32_t>(size) << 12 | (first & 0xFFFu));
++    }
+     if (!source && size != 0)
+     {
+         return false;
+@@ -611,6 +619,8 @@ bool PS2IopHostAdapter::sendSifCommand(uint32_t commandId,
+                                        const void *packet,
+                                        size_t packetSize)
+ {
++    if (ps2x::dispatch_trace::g_enabled) [[unlikely]]
++        ps2x::dispatch_trace::io(4, commandId, static_cast<uint32_t>(packetSize));
+     uint8_t *const rdram = m_activeRdram
+                                ? m_activeRdram
+                                : m_runtime.memory().getRDRAM();
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+index f193dfd..0375161 100644
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -6,6 +6,7 @@
+ #include "runtime/gs/gs_frontend.h"
+ #include "ps2_log.h"
+ #include "ps2x/deterministic.h"
++#include "runtime/dispatch_trace.h"
+ #include <atomic>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -1232,6 +1233,8 @@ void PS2Memory::write128(uint32_t address, __m128i value)
+ 
+ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+ {
++    if (ps2x::dispatch_trace::g_enabled) [[unlikely]]
++        ps2x::dispatch_trace::io(1, address, value);
+     if (address >= Ps2Ipu::kRegisterBase && address < Ps2Ipu::kRegisterEnd)
+     {
+         m_ipu->write32(address, value);
+@@ -2707,6 +2710,14 @@ int PS2Memory::pollDmaRegisters()
+ }
+ 
+ uint32_t PS2Memory::readIORegister(uint32_t address)
++{
++    const uint32_t value = readIORegisterValue(address);
++    if (ps2x::dispatch_trace::g_enabled) [[unlikely]]
++        ps2x::dispatch_trace::io(2, address, value);
++    return value;
++}
++
++uint32_t PS2Memory::readIORegisterValue(uint32_t address)
+ {
+     if (isGsPrivReg(address) || gsWorkerRegister(address))
+         syncGsWorkerForRead(m_gsWorker);
+-- 
+2.54.0.windows.1
+

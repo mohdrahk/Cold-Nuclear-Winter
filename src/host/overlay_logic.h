@@ -1,0 +1,29 @@
+// The F10 overlay's key handling (overlay.cpp), with no raylib and no file writes, so the arrow
+// keys can be tested (tests/test_overlay_logic.cpp).
+
+#pragma once
+
+#include "settings.h"
+
+namespace cw::host
+{
+    inline constexpr int kOverlayRowCount = 6;
+
+    // The keys pressed this frame.
+    struct OverlayKeys
+    {
+        bool f10 = false, escape = false, up = false, down = false, left = false, right = false, enter = false;
+    };
+
+    struct OverlayModel
+    {
+        Settings settings;
+        bool open = false;
+        int row = 0;
+    };
+
+    // Applies one frame's keys. F10 toggles and Escape closes; the others act only while open:
+    // Up and Down move the selection (wrapping), Left lowers and Right or Enter raises or toggles
+    // the selected value. Returns true when a setting changed (the caller applies and saves it).
+    bool applyOverlayKeys(OverlayModel &model, const OverlayKeys &keys);
+}

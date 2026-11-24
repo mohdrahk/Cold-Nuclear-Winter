@@ -1,0 +1,48 @@
+From 6abdb2f7cd79042aaf9d37ea57815433369f41a9 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Tue, 24 Nov 2026 03:51:26 +0300
+Subject: [PATCH] PATH3: one GIF packet per MSKPATH3 unmask window
+
+A window released as many queued PATH3 packets as its qword budget allowed, so a
+texture upload meant for a later draw could reach the GS ahead of draws that still
+read the slot it overwrites. Cold Winter queues each frame's textures on one masked
+GIF chain; CAR3's floor came out garbled in about one frame in ten on every GS
+backend. Now a window lets out one packet (the least the GS does: the mask applies at
+the end of the packet in progress), FLUSHA and a stream end drain the rest.
+CW_PATH3_ONE=0 keeps the budget.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ps2xRuntime/src/lib/ps2_memory.cpp | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+index 0375161..b48921c 100644
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -2360,6 +2360,22 @@ uint32_t PS2Memory::releaseMaskedPath3Packets(uint32_t budgetQwords)
+ 
+ void PS2Memory::releasePath3Window()
+ {
++    // One GIF packet per unmask window, the least the GS does (the mask takes effect at the end
++    // of the packet in progress); FLUSHA and a stream end still drain the rest. The qword budget
++    // below let a window release the next texture's upload too, ahead of draws that still read the
++    // slot it overwrites: Cold Winter queues a frame's textures (about 1.7 MB) on one masked GIF
++    // chain, and CAR3's alley floor sampled another texture's pixels and palette in about one
++    // frame in ten (cold-winter-recomp docs/NATIVE_PORT.md). CW_PATH3_ONE=0 keeps the budget.
++    static const bool one = [] {
++        const char *v = std::getenv("CW_PATH3_ONE");
++        return !(v && v[0] == '0');
++    }();
++    if (one)
++    {
++        if (!m_path3WindowReleased && releaseMaskedPath3Packets(1u) != 0u)
++            m_path3WindowReleased = true;
++        return;
++    }
+     const int64_t due = m_path3WindowReleased ? m_path3WindowBudget : std::max<int64_t>(m_path3WindowBudget, 1);
+     if (due <= 0)
+         return;
+-- 
+2.54.0.windows.1
+

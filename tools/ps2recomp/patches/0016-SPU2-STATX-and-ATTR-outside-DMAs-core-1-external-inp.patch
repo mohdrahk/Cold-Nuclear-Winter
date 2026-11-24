@@ -1,0 +1,87 @@
+From 9f10ae0ef40934a69bd847eb472dcc0feb526d72 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Tue, 3 Nov 2026 12:59:07 +0300
+Subject: [PATCH 16/19] SPU2: STATX and ATTR outside DMAs, core 1 external
+ input uses AVOL
+
+STATX reports a finished transfer whatever ATTR holds by then, ATTR reads
+hide a transfer mode outside a DMA, and core 0 reaches the mix through core
+1's AVOL (libsd starts BVOL at 0). RenderWare Audio needs all three.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ps2xIOP/src/emulator/core/iop_spu2.cpp | 21 ++++++++++++++++-----
+ ps2xIOP/src/emulator/core/iop_spu2.h   |  2 +-
+ ps2xIOP/tests/spu2_tests.cpp           |  4 ++--
+ 3 files changed, 19 insertions(+), 8 deletions(-)
+
+diff --git a/ps2xIOP/src/emulator/core/iop_spu2.cpp b/ps2xIOP/src/emulator/core/iop_spu2.cpp
+index 31191ff..affb422 100644
+--- a/ps2xIOP/src/emulator/core/iop_spu2.cpp
++++ b/ps2xIOP/src/emulator/core/iop_spu2.cpp
+@@ -210,7 +210,17 @@ namespace ps2x::iop::detail
+         case RegStatx:
+             if (state.dmaBusy)
+                 return StatxBusy;
+-            return (state.dmaDone && (state.attr & AttrTransferMask) != 0u) ? StatxDone : uint16_t{0};
++            // The transfer that finished sets this, whatever ATTR holds by then: RenderWare Audio
++            // re-arms its IRQ with an absolute ATTR in the middle of DMAs, and libsd's DMA end
++            // handler polls here before its callback.
++            return state.dmaDone ? StatxDone : uint16_t{0};
++        case RegAttr:
++            // No transfer mode outside a DMA. RenderWare Audio writes back an ATTR it read
++            // while one ran, which can land after libsd's handler cleared the mode, and libsd
++            // then refuses every transfer on this core for good (-210).
++            if (state.dmaBusy)
++                return state.attr;
++            return static_cast<uint16_t>(state.attr & ~AttrTransferMask);
+         case RegTsa:
+             return static_cast<uint16_t>((state.transferAddress >> 16u) & 0xFu);
+         case RegTsa + 2u:
+@@ -712,10 +722,11 @@ namespace ps2x::iop::detail
+             {
+                 memoryOutWrite(0x800u + position, static_cast<int16_t>(clamp16(outLeft)));
+                 memoryOutWrite(0xA00u + position, static_cast<int16_t>(clamp16(outRight)));
+-                // Core 1's BVOL: the external input volume, a plain signed level.
+-                const uint32_t bvol = (RegBvol + 0x28u) >> 1;
+-                external[0] = (clamp16(outLeft) * static_cast<int16_t>(m_raw[bvol])) >> 15;
+-                external[1] = (clamp16(outRight) * static_cast<int16_t>(m_raw[bvol + 1u])) >> 15;
++                // Core 1's AVOL: the external input volume, a plain signed level. libsd starts
++                // core 1 with AVOL at 0x7fff and BVOL (the sound data input's) at 0.
++                const uint32_t avol = (RegAvol + 0x28u) >> 1;
++                external[0] = (clamp16(outLeft) * static_cast<int16_t>(m_raw[avol])) >> 15;
++                external[1] = (clamp16(outRight) * static_cast<int16_t>(m_raw[avol + 1u])) >> 15;
+             }
+             else
+             {
+diff --git a/ps2xIOP/src/emulator/core/iop_spu2.h b/ps2xIOP/src/emulator/core/iop_spu2.h
+index 72fc483..9e05030 100644
+--- a/ps2xIOP/src/emulator/core/iop_spu2.h
++++ b/ps2xIOP/src/emulator/core/iop_spu2.h
+@@ -56,7 +56,7 @@ namespace ps2x::iop::detail
+         static constexpr uint32_t RegStatx = 0x344u;
+         // Absolute offsets of the per-core volume block (core 1 is at +0x28).
+         static constexpr uint32_t RegMvol = 0x760u;  // MVOLL, MVOLR (volume/sweep format)
+-        static constexpr uint32_t RegBvol = 0x76Cu;  // BVOLL, BVOLR: external input (core 0 into core 1)
++        static constexpr uint32_t RegAvol = 0x768u;  // AVOLL, AVOLR: external input (core 0 into core 1)
+         static constexpr uint32_t RegMvolx = 0x770u; // MVOLXL, MVOLXR: current master volume
+         static constexpr uint32_t RegSpdifIrqInfo = 0x7C2u;
+ 
+diff --git a/ps2xIOP/tests/spu2_tests.cpp b/ps2xIOP/tests/spu2_tests.cpp
+index ba71e60..7427dc0 100644
+--- a/ps2xIOP/tests/spu2_tests.cpp
++++ b/ps2xIOP/tests/spu2_tests.cpp
+@@ -244,8 +244,8 @@ namespace
+         spu.write16(Base + 0x762u, 0x3FFF);
+         spu.write16(Base + 0x788u, 0x3FFF);         // core 1 master volume
+         spu.write16(Base + 0x78Au, 0x3FFF);
+-        spu.write16(Base + 0x794u, 0x7FFF);         // core 1 external input volume
+-        spu.write16(Base + 0x796u, 0x7FFF);
++        spu.write16(Base + 0x790u, 0x7FFF);         // core 1 external input volume (AVOL)
++        spu.write16(Base + 0x792u, 0x7FFF);
+     }
+ 
+     void testAudioOutputAndRelease()
+-- 
+2.54.0.windows.1
+

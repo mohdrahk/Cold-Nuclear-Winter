@@ -1,0 +1,33 @@
+# Disc images and extracted assets: never commit
+*.iso
+*.bin
+*.cue
+*.img
+*.mdf
+*.chd
+assets/
+extracted/
+
+# Reference repos
+refs/
+
+# Ghidra projects and build output
+*.gpr
+*.rep/
+ghidra_projects/
+build/
+out/
+cmake-build-*/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Python
+__pycache__/
+*.pyc
+
+# Delegated task logs
+tasks/logs/

@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Sat, 24 Oct 2026 19:42:33 +0000
+Subject: [PATCH 4/5] IOP: start modules with a real argc and argv
+
+loadImage called a module entry as start(argumentSize, buffer): the byte count as argc and the raw argument buffer as argv. LoadStartModule passes argc and an array of string pointers, argv[0] being the module path and the rest the NUL-separated arguments. Modules that check their arguments, such as RenderWare RtFS (rtfsiop), printed their usage and exited.
+---
+ ps2xIOP/src/emulator/iop_emulator.cpp | 40 +++++++++++++++++++++++----
+ 1 file changed, 34 insertions(+), 6 deletions(-)
+
+diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
+index 3e119b4..c4e8d11 100644
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -950,17 +950,45 @@ namespace ps2x::iop::detail
+             module.entry = loaded.entry;
+             module.gp = loaded.gp;
+ 
+-            uint32_t args = 0u;
++            // An IOP module starts as start(argc, argv), the way LoadStartModule
++            // calls it: argv[0] is the module path, followed by the
++            // NUL-separated strings of the argument buffer, and argv[argc] is 0.
++            std::vector<std::string> argv{module.path};
+             if (arguments && argumentSize)
+             {
+-                args = allocate(argumentSize + 1u, 16u);
+-                if (args)
++                const char *text = static_cast<const char *>(arguments);
++                size_t first = 0u;
++                for (size_t i = 0u; i <= argumentSize; ++i)
+                 {
+-                    writeRam(args, arguments, argumentSize);
+-                    write8(args + argumentSize, 0u);
++                    if (i == argumentSize || text[i] == '\0')
++                    {
++                        if (i > first)
++                            argv.emplace_back(text + first, i - first);
++                        first = i + 1u;
++                    }
++                }
++            }
++            const uint32_t argc = static_cast<uint32_t>(argv.size());
++            uint32_t blockSize = (argc + 1u) * 4u;
++            for (const std::string &arg : argv)
++                blockSize += static_cast<uint32_t>(arg.size()) + 1u;
++            const uint32_t args = allocate(blockSize, 16u);
++            if (args)
++            {
++                uint32_t text = args + (argc + 1u) * 4u;
++                for (uint32_t i = 0u; i < argc; ++i)
++                {
++                    const uint32_t length = static_cast<uint32_t>(argv[i].size());
++                    const uint8_t pointer[4] = {uint8_t(text), uint8_t(text >> 8), uint8_t(text >> 16), uint8_t(text >> 24)};
++                    writeRam(args + i * 4u, pointer, 4u);
++                    writeRam(text, argv[i].data(), length);
++                    write8(text + length, 0u);
++                    text += length + 1u;
+                 }
++                const uint8_t terminator[4] = {0u, 0u, 0u, 0u};
++                writeRam(args + argc * 4u, terminator, 4u);
+             }
+-            const uint32_t startResult = callFunction(module.entry, argumentSize, args, 0u, 0u, module.gp);
++            const uint32_t startResult = callFunction(module.entry, args ? argc : 0u, args, 0u, 0u, module.gp);
+             if (args)
+                 freeAllocation(args);
+             module.resident = startResult == 0u || startResult == 2u;

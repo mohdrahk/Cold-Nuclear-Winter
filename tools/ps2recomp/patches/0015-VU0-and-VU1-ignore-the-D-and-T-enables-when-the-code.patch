@@ -1,0 +1,88 @@
+From c4f58aa1f95ebd84ee121d6a41dddfd1cbce5227 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Mon, 2 Nov 2026 23:43:12 +0300
+Subject: [PATCH] VU0 and VU1: ignore the D and T enables when the code has no
+ D or T bits
+
+An enabled stop keeps a VU out of the compiled routines and out of the recordings.
+Karma enables them on code without D or T bits, so both units always ran interpreted.
+---
+ ps2xRuntime/src/lib/ps2_runtime.cpp | 39 ++++++++++++++++++++++++++---
+ 1 file changed, 35 insertions(+), 4 deletions(-)
+
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index e412025..3e973c2 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -404,6 +404,31 @@ namespace
+ }
+ 
+ // The frame texture follows the scanout size, which high-resolution scanout doubles.
++// FBRST enables the D and T stops, but they only act on code with D or T bits. An enabled stop
++// keeps a VU out of the compiled routines, which cannot honor one, and out of the recordings:
++// MathEngine Karma enables them on code that has none, so VU0 and VU1 ran interpreted.
++struct VuStopScan
++{
++    uint64_t generation = ~0ull;
++    bool hasStops = true;
++};
++static VuStopScan s_vu1Stops;
++static bool vuCodeHasStopBits(const uint8_t *code, uint32_t size, uint64_t generation, VuStopScan &scan)
++{
++    if (generation != scan.generation)
++    {
++        scan.generation = generation;
++        scan.hasStops = false;
++        for (uint32_t i = 4u; i + 4u <= size && !scan.hasStops; i += 8u)
++        {
++            uint32_t upper = 0u;
++            std::memcpy(&upper, code + i, sizeof(upper));
++            scan.hasStops = (upper & 0x18000000u) != 0u; // D is bit 28, T bit 27
++        }
++    }
++    return scan.hasStops;
++}
++
+ static void EnsureFrameTexture(Texture2D &tex, uint32_t width, uint32_t height)
+ {
+     if (tex.id != 0 && uint32_t(tex.width) == width && uint32_t(tex.height) == height)
+@@ -812,9 +837,9 @@ bool PS2Runtime::syncCoreSubsystems()
+                                          cpuContext = &m_cpuContext;
+                                      }
+                                      m_vu1.state().dBitEnabled =
+-                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
++                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u && vuCodeHasStopBits(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE, m_memory.getVU1CodeGeneration(), s_vu1Stops);
+                                      m_vu1.state().tBitEnabled =
+-                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
++                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u && vuCodeHasStopBits(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE, m_memory.getVU1CodeGeneration(), s_vu1Stops);
+                                      m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
+                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
+                                                    m_gs, &m_memory, startPC, top, itop, 65536);
+@@ -832,9 +857,9 @@ bool PS2Runtime::syncCoreSubsystems()
+                                          cpuContext = &m_cpuContext;
+                                      }
+                                      m_vu1.state().dBitEnabled =
+-                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
++                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u && vuCodeHasStopBits(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE, m_memory.getVU1CodeGeneration(), s_vu1Stops);
+                                      m_vu1.state().tBitEnabled =
+-                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
++                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u && vuCodeHasStopBits(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE, m_memory.getVU1CodeGeneration(), s_vu1Stops);
+                                      m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
+                                                   m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
+                                                   m_gs, &m_memory, top, itop, 65536);
+@@ -1627,6 +1652,12 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
+     // just keeps counting. Resetting twice cost about 4% of the EE thread in races.
+     const uint64_t startCycle = m_vu0.state().cycles;
+     copyVu0ContextToState(ctx, m_vu0.state());
++    // See vuCodeHasStopBits. Karma enables D on code that has none.
++    {
++        static VuStopScan s_vu0Stops;
++        if (!vuCodeHasStopBits(vu0Code, PS2_VU0_CODE_SIZE, m_memory.getVU0CodeGeneration(), s_vu0Stops))
++            m_vu0.state().dBitEnabled = m_vu0.state().tBitEnabled = false;
++    }
+     // The EE waits for VU0 (VPU_STAT, QMFC2.I) until the microprogram ends, so it runs to its
+     // E bit here. The cap only stops a program that never ends.
+     constexpr uint32_t kVu0CycleCap = 1u << 24;
+-- 
+2.54.0.windows.1
+

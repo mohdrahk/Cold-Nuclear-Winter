@@ -1,0 +1,119 @@
+From 17c693672051214f77be53f7542491966e67c95c Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Fri, 20 Nov 2026 21:10:02 +0300
+Subject: [PATCH] Frame dumps on request: g<tag>_<k>.png for a host's own
+ frames
+
+ps2x::frame_dump::request(tag, count) saves the next count uploaded frames
+as g<tag>_<k>.png in PS2X_DUMP_FRAMES_DIR, so a host can pair the GS picture
+with its own view of a frame (Cold Winter's scene capture asks for each
+captured frame). PS2X_DUMP_FRAMES_EVERY=0 turns the periodic dumps off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ps2xRuntime/include/runtime/frame_dump.h | 13 ++++++++
+ ps2xRuntime/src/lib/ps2_runtime.cpp      | 41 ++++++++++++++++++++----
+ 2 files changed, 47 insertions(+), 7 deletions(-)
+ create mode 100644 ps2xRuntime/include/runtime/frame_dump.h
+
+diff --git a/ps2xRuntime/include/runtime/frame_dump.h b/ps2xRuntime/include/runtime/frame_dump.h
+new file mode 100644
+index 0000000..8784d63
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/frame_dump.h
+@@ -0,0 +1,13 @@
++#pragma once
++
++#include <cstdint>
++
++namespace ps2x::frame_dump
++{
++// Frame dumps on request (PS2X_DUMP_FRAMES_DIR must be set): the next `count` uploaded frames
++// are saved as g<tag>_<k>.png, k from 0. A host uses it to pair the GS picture with its own
++// view of a frame (the tag is its frame number); the picture of a frame reaches the window a
++// frame or two after the frame is drawn, which is what several k show. Any thread.
++// PS2X_DUMP_FRAMES_EVERY=0 turns the periodic dumps off, leaving only these.
++void request(uint64_t tag, uint32_t count);
++}
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 9f6d0c8..86e1026 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -6,6 +6,7 @@
+ #include "ps2_runtime_macros.h"
+ #include "runtime/gs/gs_frontend.h"
+ #include "runtime/frame_capture.h"
++#include "runtime/frame_dump.h"
+ #ifdef PS2X_GS_PARALLEL
+ #include "runtime/gs/gs_parallel_backend.h"
+ #endif
+@@ -444,25 +445,51 @@ static void EnsureFrameTexture(Texture2D &tex, uint32_t width, uint32_t height)
+ }
+ 
+ // PS2X_DUMP_FRAMES_DIR=<dir>: save every PS2X_DUMP_FRAMES_EVERY-th (default
+-// 100) uploaded frame there as frame_NNNNNN.png, with alpha forced opaque (the
+-// GS alpha is not display alpha). For headless runs, where capturing the
+-// window gives nothing. Frames read back to host memory and frames the GS
++// 100, 0 for none) uploaded frame there as frame_NNNNNN.png, with alpha forced
++// opaque (the GS alpha is not display alpha), plus the frames a host asks for
++// (runtime/frame_dump.h) as g<tag>_<k>.png. For headless runs, where capturing
++// the window gives nothing. Frames read back to host memory and frames the GS
+ // backend shares with the window (paraLLEl-GS) count alike.
+-static uint32_t s_frameDumpIndex = 0u;
++static char s_frameDumpName[64] = "";
++static std::atomic<uint64_t> s_dumpRequestTag{0};
++static std::atomic<uint32_t> s_dumpRequestLeft{0};
++static uint32_t s_dumpRequestDone = 0u;
++
++namespace ps2x::frame_dump
++{
++void request(uint64_t tag, uint32_t count)
++{
++    s_dumpRequestLeft.store(0, std::memory_order_relaxed);
++    s_dumpRequestTag.store(tag, std::memory_order_relaxed);
++    s_dumpRequestDone = 0u;
++    s_dumpRequestLeft.store(count, std::memory_order_release);
++}
++}
++
+ static bool FrameDumpDue()
+ {
+     static const char *s_dumpDir = std::getenv("PS2X_DUMP_FRAMES_DIR");
+     static const uint32_t s_dumpEvery = []
+     {
+         const char *every = std::getenv("PS2X_DUMP_FRAMES_EVERY");
++        if (every && every[0] == '0' && every[1] == '\0')
++            return 0u;
+         const long value = every ? std::strtol(every, nullptr, 10) : 0;
+         return value > 0 ? static_cast<uint32_t>(value) : 100u;
+     }();
+     static uint32_t s_dumpCounter = 0u;
+     if (!s_dumpDir || !*s_dumpDir)
+         return false;
+-    s_frameDumpIndex = s_dumpCounter;
+-    return (s_dumpCounter++ % s_dumpEvery) == 0u;
++    const uint32_t index = s_dumpCounter++;
++    if (const uint32_t left = s_dumpRequestLeft.load(std::memory_order_acquire); left > 0u)
++    {
++        std::snprintf(s_frameDumpName, sizeof s_frameDumpName, "g%llu_%u",
++                      static_cast<unsigned long long>(s_dumpRequestTag.load(std::memory_order_relaxed)), s_dumpRequestDone++);
++        s_dumpRequestLeft.store(left - 1u, std::memory_order_relaxed);
++        return true;
++    }
++    std::snprintf(s_frameDumpName, sizeof s_frameDumpName, "frame_%06u", index);
++    return s_dumpEvery != 0u && (index % s_dumpEvery) == 0u;
+ }
+ 
+ // Writes the frame FrameDumpDue last approved; pixels are RGBA8 and get their
+@@ -473,7 +500,7 @@ static void DumpFrame(uint8_t *pixels, uint32_t width, uint32_t height)
+         pixels[i] = 0xFF;
+     Image image{pixels, int(width), int(height), 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+     char path[1024];
+-    std::snprintf(path, sizeof path, "%s/frame_%06u.png", std::getenv("PS2X_DUMP_FRAMES_DIR"), s_frameDumpIndex);
++    std::snprintf(path, sizeof path, "%s/%s.png", std::getenv("PS2X_DUMP_FRAMES_DIR"), s_frameDumpName);
+     ExportImage(image, path);
+ }
+ 
+-- 
+2.54.0.windows.1
+

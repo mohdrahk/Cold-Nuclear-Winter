@@ -1,0 +1,311 @@
+From 9ea093926f38290e09282cbc6958ba488aae73d8 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Wed, 4 Nov 2026 21:40:12 +0300
+Subject: [PATCH] IOP: per-type trace of RWA.IRX's queued SIF packets
+
+---
+ ps2xIOP/src/emulator/iop_emulator.cpp | 266 ++++++++++++++++++++++++++
+ 1 file changed, 266 insertions(+)
+
+diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
+index fdc627f..7226518 100644
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -617,7 +617,12 @@ namespace ps2x::iop::detail
+                     return *running;
+             }
+ 
++            const uint32_t rwaStepPc = traceRwaWorker ? cpu.pc : 0u;
++            if (traceRwaWorker)
++                rwaWorkerBeforeStep(cpu);
+             const bool running = cpuCore.executeInstruction(cpu, instruction);
++            if (traceRwaWorker)
++                rwaWorkerAfterStep(rwaStepPc, instruction, cpu);
+             // Apart: MSVC added the two counters as one 16-byte vector, and the loads of
+             // totalCycles that follow waited for its store.
+             ++totalInstructions;
+@@ -635,6 +640,218 @@ namespace ps2x::iop::detail
+             return false;
+         }
+ 
++        // BDR_TRACE_RWA_WORKER=1 (docs/AUDIO.md): per-type trace of the SIF packets RWA.IRX's
++        // worker dispatches. RWA's SIF handler copies each 0x30-byte packet into a ring at
++        // module 0x261e0 and wakes the worker; the worker calls 0x114f4, which handles types
++        // below 9 itself (jump table) and sends the rest through the callback RWA registers
++        // at init (0x1864c, pointed to by module 0x229b4). That callback compares the packet
++        // type and branches to the per-type handler, so the first taken branch past its
++        // compare prologue is the address that handles the packet.
++        PS2X_IOP_COLD void rwaWorkerBeforeStep(CpuState &cpu)
++        {
++            if (rwaBase == 0u)
++                return;
++            const uint32_t offset = cpu.pc - rwaBase;
++            // 0x11914 is where the dispatcher continues once the type callback returns, so
++            // this is the first instruction after the 0x14 handler has had its say.
++            if (rwaStatusArmed && offset == kRwaStatusReturn)
++            {
++                rwaReportStatus();
++                return;
++            }
++            if (offset != kRwaDispatchEntry)
++                return;
++            // A path that made no indirect jump inside the window leaves rwaInPacket set.
++            // Start clean for this packet instead of losing every packet behind it.
++            if (rwaInPacket)
++            {
++                rwaInPacket = false;
++                if (rwaMissedDispatches++ < 5u)
++                    std::fprintf(stderr, "[rwa-worker] previous type %02x made no indirect jump; continuing\n",
++                                 rwaPacketType);
++            }
++            rwaInPacket = true;
++            rwaInPacketBudget = 64u;
++            rwaWantTypeHandler = false;
++            rwaPacketAddress = cpu.gpr[4];
++            rwaPacketType = memory.read32(rwaPacketAddress + 0x10u);
++            for (uint32_t i = 0u; i < 7u; ++i)
++                rwaPacketWords[i] = memory.read32(rwaPacketAddress + 0x14u + i * 4u);
++            // Uploads carry their destination in +0x1c: the packet's data is already
++            // there, copied by SIF DMA, so its first words show what is being fed.
++            rwaPayload0 = rwaPayload1 = rwaPayload2 = rwaPayload3 = 0u;
++            rwaGuest0 = rwaGuest1 = rwaGuest2 = rwaGuest3 = 0u;
++            rwaObjectData0 = 0u;
++            if (rwaPacketType == 0x36u)
++            {
++                // The EE source (+0x18) is the object the game uploads; the IOP handle
++                // (+0x1c) is RWA's object, whose first word points at its data area.
++                uint32_t guest[4] = {};
++                if (host.readGuest(rwaPacketWords[1], guest, sizeof guest))
++                {
++                    rwaGuest0 = guest[0];
++                    rwaGuest1 = guest[1];
++                    rwaGuest2 = guest[2];
++                    rwaGuest3 = guest[3];
++                }
++                const uint32_t object = rwaPacketWords[2] & ~3u;
++                rwaObjectData0 = memory.read32(memory.read32(object) & ~3u);
++            }
++            if (rwaPacketType == 0x36u || rwaPacketType == 0x07u)
++            {
++                const uint32_t address = rwaPacketWords[2] & ~3u;
++                rwaPayload0 = memory.read32(address);
++                rwaPayload1 = memory.read32(address + 4u);
++                rwaPayload2 = memory.read32(address + 8u);
++                rwaPayload3 = memory.read32(address + 12u);
++            }
++            // Type 0x14 is the 0x680-byte status block the EE sends to RWA's fixed buffer
++            // and reads back. Snapshot it now and compare once the handler has returned.
++            if (rwaPacketType == 0x14u)
++            {
++                rwaStatusArmed = true;
++                rwaStatusAddress = rwaPacketWords[2] & ~3u;
++                for (uint32_t i = 0u; i < rwaStatusBefore.size(); ++i)
++                    rwaStatusBefore[i] = memory.read32(rwaStatusAddress + i * 4u);
++            }
++            rwaProducer = memory.read32(rwaBase + kRwaQueueProducer);
++            rwaConsumer = memory.read32(rwaBase + kRwaQueueConsumer);
++            const uint32_t callback = memory.read32(rwaBase + kRwaCallbackPointer);
++            if (callback != rwaLastCallback)
++            {
++                rwaLastCallback = callback;
++                std::fprintf(stderr, "[rwa-worker] dispatcher %08x callback %08x\n",
++                             rwaBase + kRwaDispatchEntry, callback);
++            }
++        }
++
++        PS2X_IOP_COLD void rwaWorkerAfterStep(uint32_t pc, uint32_t instruction, CpuState &cpu)
++        {
++            if (rwaBase == 0u)
++                return;
++            if (rwaInPacket)
++            {
++                if (--rwaInPacketBudget == 0u)
++                {
++                    rwaInPacket = false;
++                    if (rwaMissedDispatches++ < 5u)
++                        std::fprintf(stderr, "[rwa-worker] type %02x dispatch left the window without an indirect jump\n",
++                                     rwaPacketType);
++                    return;
++                }
++                const uint32_t opcode = instruction >> 26u;
++                const uint32_t funct = instruction & 63u;
++                // The dispatcher reaches the packet handler through exactly one indirect
++                // jump: the type jump table below 9, or the registered callback above 9.
++                if (opcode != 0u || (funct != 8u && funct != 9u) || !cpu.branchPending)
++                    return;
++                rwaInPacket = false;
++                if (pc == rwaBase + kRwaDispatchReturn)
++                    rwaReportPacket(0u, "no handler: callback is zero");
++                else if (cpu.branchTarget == rwaBase + kRwaCallbackEntry)
++                {
++                    rwaWantTypeHandler = true;
++                    rwaWantTypeHandlerBudget = 256u;
++                }
++                else
++                    rwaReportPacket(cpu.branchTarget, nullptr);
++                return;
++            }
++            if (rwaWantTypeHandler)
++            {
++                if (--rwaWantTypeHandlerBudget == 0u)
++                    rwaWantTypeHandler = false;
++                else if (cpu.branchPending && cpu.branchTarget >= rwaBase + kRwaCallbackHandlers)
++                {
++                    rwaWantTypeHandler = false;
++                    rwaReportPacket(cpu.branchTarget, "via callback");
++                }
++            }
++        }
++
++        PS2X_IOP_COLD void rwaReportPacket(uint32_t handler, const char *note)
++        {
++            if (rwaDispatchLines >= kRwaTraceCap)
++                return;
++            ++rwaDispatchLines;
++            std::fprintf(stderr,
++                         "[rwa-worker] %llu type %02x pkt %08x q %u/%u handler %08x%s%s"
++                         " a14=%08x a18=%08x a1c=%08x a20=%08x a24=%08x a28=%08x a2c=%08x\n",
++                         static_cast<unsigned long long>(totalCycles), rwaPacketType, rwaPacketAddress,
++                         rwaConsumer, rwaProducer, handler, note ? " " : "", note ? note : "",
++                         rwaPacketWords[0], rwaPacketWords[1], rwaPacketWords[2], rwaPacketWords[3],
++                         rwaPacketWords[4], rwaPacketWords[5], rwaPacketWords[6]);
++            if (rwaPacketType == 0x36u || rwaPacketType == 0x07u)
++                std::fprintf(stderr, "[rwa-worker]   payload %08x %08x %08x %08x at %08x\n",
++                             rwaPayload0, rwaPayload1, rwaPayload2, rwaPayload3, rwaPacketWords[2]);
++            if (rwaPacketType == 0x36u)
++                std::fprintf(stderr, "[rwa-worker]   ee %08x %08x %08x %08x object-data0 %08x\n",
++                             rwaGuest0, rwaGuest1, rwaGuest2, rwaGuest3, rwaObjectData0);
++            if (rwaDispatchLines == kRwaTraceCap)
++                std::fprintf(stderr, "[rwa-worker] line cap %u reached, further packets are not logged\n",
++                             kRwaTraceCap);
++        }
++
++        // Compare the 0x680-byte type 0x14 block before and after RWA's handler. If the
++        // handler changes nothing, the EE's status exchange is an echo and the stream state
++        // it reads back is whatever the EE itself sent.
++        PS2X_IOP_COLD void rwaReportStatus()
++        {
++            rwaStatusArmed = false;
++            uint32_t changed = 0u;
++            uint32_t firstChanged = static_cast<uint32_t>(rwaStatusBefore.size());
++            for (uint32_t i = 0u; i < rwaStatusBefore.size(); ++i)
++            {
++                if (memory.read32(rwaStatusAddress + i * 4u) != rwaStatusBefore[i])
++                {
++                    if (changed == 0u)
++                        firstChanged = i;
++                    ++changed;
++                }
++            }
++            if (changed == 0u && rwaStatusLines >= 8u)
++                return;
++            ++rwaStatusLines;
++            std::fprintf(stderr, "[rwa-worker] status cyc %llu addr %08x changed %u first %u\n",
++                         static_cast<unsigned long long>(totalCycles), rwaStatusAddress, changed,
++                         firstChanged);
++            std::fprintf(stderr, "[rwa-worker]   before");
++            for (uint32_t i = 0u; i < 16u; ++i)
++                std::fprintf(stderr, " %08x", rwaStatusBefore[i]);
++            std::fprintf(stderr, "\n[rwa-worker]   after ");
++            for (uint32_t i = 0u; i < 16u; ++i)
++                std::fprintf(stderr, " %08x", memory.read32(rwaStatusAddress + i * 4u));
++            std::fprintf(stderr, "\n");
++            uint32_t shown = 0u;
++            for (uint32_t i = 0u; i < rwaStatusBefore.size() && shown < 8u; ++i)
++            {
++                const uint32_t after = memory.read32(rwaStatusAddress + i * 4u);
++                if (after != rwaStatusBefore[i])
++                {
++                    std::fprintf(stderr, "[rwa-worker]   word %u before %08x after %08x\n", i,
++                                 rwaStatusBefore[i], after);
++                    ++shown;
++                }
++            }
++        }
++
++        // RWA.IRX arrives through sceSifLoadModuleBuffer, so its Module name is a buffer
++        // address. Find it by the dispatcher's first two instructions instead.
++        PS2X_IOP_COLD void armRwaWorkerTrace(int moduleId)
++        {
++            const auto it = modules.find(moduleId);
++            if (it == modules.end())
++                return;
++            const uint32_t base = it->second.base;
++            if (memory.read32(base + kRwaDispatchEntry) != 0x27BDFFC8u ||
++                memory.read32(base + kRwaDispatchEntry + 4u) != 0xAFBF002Cu)
++                return;
++            rwaBase = base;
++            rwaLastCallback = 0u;
++            std::fprintf(stderr, "[rwa-worker] armed: module base %08x, dispatcher %08x\n", base,
++                         base + kRwaDispatchEntry);
++        }
++
+         PS2X_IOP_COLD void traceCallsAndReturns(CpuState &cpu)
+         {
+             for (auto pending = tracedReturns.begin(); pending != tracedReturns.end(); ++pending)
+@@ -1054,6 +1271,9 @@ namespace ps2x::iop::detail
+             result.startResult = static_cast<int32_t>(startResult);
+             modules[module.id] = std::move(module);
+ 
++            if (traceRwaWorker)
++                armRwaWorkerTrace(result.moduleId);
++
+             std::ostringstream out;
+             out << "[IOP] loaded IRX id=" << result.moduleId
+                 << " entry=0x" << std::hex << modules[result.moduleId].entry
+@@ -1153,6 +1373,52 @@ namespace ps2x::iop::detail
+         static constexpr int kSpu2Irq = 9;
+         static constexpr int kSpu0DmaIrq = 0x24;
+         static constexpr int kSpu1DmaIrq = 0x28;
++        // BDR_TRACE_RWA_WORKER=1: RWA.IRX's queue worker, by module-relative address. These
++        // are from MODULES/RWA.IRX (build/rwa.dis): 0x114f4 dispatches a queued packet,
++        // 0x11a30 is its return, 0x1864c is the type callback, 0x187cc the first per-type
++        // handler after the callback's compare prologue, and 0x229c4/0x229c8 the ring's
++        // consumer and producer indices. The module is loaded from an EE buffer, so the base
++        // is found by the dispatcher's first two instructions, not by its path.
++        const bool traceRwaWorker = []
++        {
++            const char *value = std::getenv("BDR_TRACE_RWA_WORKER");
++            return value && value[0] != '\0' && value[0] != '0';
++        }();
++        static constexpr uint32_t kRwaDispatchEntry = 0x114f4u;
++        static constexpr uint32_t kRwaDispatchReturn = 0x11a30u;
++        static constexpr uint32_t kRwaCallbackPointer = 0x229b4u;
++        static constexpr uint32_t kRwaQueueConsumer = 0x229c4u;
++        static constexpr uint32_t kRwaQueueProducer = 0x229c8u;
++        static constexpr uint32_t kRwaCallbackEntry = 0x1864cu;
++        static constexpr uint32_t kRwaCallbackHandlers = 0x187ccu;
++        static constexpr uint32_t kRwaStatusReturn = 0x11914u;
++        static constexpr uint32_t kRwaTraceCap = 20000u;
++        uint32_t rwaBase = 0u;
++        bool rwaInPacket = false;
++        uint32_t rwaInPacketBudget = 0u;
++        uint32_t rwaMissedDispatches = 0u;
++        bool rwaStatusArmed = false;
++        uint32_t rwaStatusAddress = 0u;
++        std::array<uint32_t, 0x680u / 4u> rwaStatusBefore{};
++        uint32_t rwaStatusLines = 0u;
++        bool rwaWantTypeHandler = false;
++        uint32_t rwaWantTypeHandlerBudget = 0u;
++        uint32_t rwaPacketType = 0u;
++        uint32_t rwaPacketAddress = 0u;
++        std::array<uint32_t, 7> rwaPacketWords{};
++        uint32_t rwaPayload0 = 0u;
++        uint32_t rwaPayload1 = 0u;
++        uint32_t rwaPayload2 = 0u;
++        uint32_t rwaPayload3 = 0u;
++        uint32_t rwaGuest0 = 0u;
++        uint32_t rwaGuest1 = 0u;
++        uint32_t rwaGuest2 = 0u;
++        uint32_t rwaGuest3 = 0u;
++        uint32_t rwaObjectData0 = 0u;
++        uint32_t rwaProducer = 0u;
++        uint32_t rwaConsumer = 0u;
++        uint32_t rwaLastCallback = 0u;
++        uint32_t rwaDispatchLines = 0u;
+         uint32_t traceHardwareWrites = 0u;
+         uint32_t traceSio2Lines = 0u;
+         std::array<std::vector<uint8_t>, 2> lastSio2Poll{};
+-- 
+2.54.0.windows.1
+
