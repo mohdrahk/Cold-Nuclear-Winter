@@ -7,7 +7,11 @@
 
 namespace cw::host
 {
-    inline constexpr int kOverlayRowCount = 6;
+    inline constexpr int kOverlayRowCount = 8;
+    // Row 6 switches the frame rate between 60 and 30 (Settings::frameRate).
+    inline constexpr int kOverlayFrameRateRow = 6;
+    // The last row is "Updates": Enter or Right on it asks for the install (installRequested).
+    inline constexpr int kOverlayUpdateRow = 7;
 
     // The keys pressed this frame.
     struct OverlayKeys
@@ -20,6 +24,7 @@ namespace cw::host
         Settings settings;
         bool open = false;
         int row = 0;
+        bool installRequested = false; // set by Enter or Right on the Updates row; the caller clears it
     };
 
     // Applies one frame's keys. F10 toggles and Escape closes; the others act only while open:

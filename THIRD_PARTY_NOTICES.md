@@ -64,3 +64,13 @@ GIF tag layout for register writes, and the BIOS SMODE1/SYNCV defaults.
 GPL-3.0. Its PS2Recomp runtime overlay is applied by `tools/ps2recomp/setup.sh`.
 `tools/vu/vu_program_manifest.py` and `tools/vu/compile_vu_programs.py` are copied
 from its `tools/` folder unchanged (see `docs/VU_MANIFEST.md`).
+
+## SPIRV-Cross
+
+https://github.com/KhronosGroup/SPIRV-Cross, Apache-2.0. Copyright 2015-2021 Arm Limited
+and 2016-2021 Robert Konrad (per file headers).
+
+Compiled into `cwreplay.exe` and `cw-native.dll` on Windows from a `refs/SPIRV-Cross` checkout
+(`tools/cwreplay/CMakeLists.txt`): its core and HLSL sources translate the native renderer's
+shaders to HLSL for the Direct3D 12 fallback (`src/cwreplay/shader_d3d.cpp`). A release that
+ships `cw-native.dll` must include SPIRV-Cross's `LICENSE` (the Apache License 2.0 text).

@@ -16,6 +16,11 @@ namespace cw::host
             case 2: s.fastLoading = !s.fastLoading; return true;
             case 3: s.masterVolume = std::clamp(s.masterVolume + 5 * direction, 0, 100); return true;
             case 4: s.stickDeadzone = std::clamp(s.stickDeadzone + 0.05 * direction, 0.0, 0.9); return true;
+            case kOverlayFrameRateRow: s.frameRate = s.frameRate == 60 ? 30 : 60; return true;
+            case kOverlayUpdateRow:
+                if (direction > 0)
+                    m.installRequested = true;
+                return false; // not a setting
             default: return false; // pad_device: the first controller is the only choice for now
             }
         }

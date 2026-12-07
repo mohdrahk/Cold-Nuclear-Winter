@@ -75,6 +75,29 @@
 //                   from RpPTankAtomicLock 0x00459430); RpPTankData is at extension + 0x50.
 //   16 clear:       (version 4) u64 frame, u32 camera, u32 mode (1 image, 2 depth): an
 //                   RwCameraClear in a captured frame; it belongs to the next camera update
+//   22 morph targets: (version 4, an asset) u32 geometry, u32 vertices, u32 n, then n x { u32 flags,
+//                   u32 run bytes, u32 deltas, the runs (padded to 4), then for each flag set, in
+//                   this order, the deltas: 2 positions (12 bytes each), 0x10 normals (12), 8
+//                   prelit (4), 4 texture coordinates (8) }: the geometry's RpDMorph targets,
+//                   written when first seen and when they change (faces: the lips move by these).
+//   23 morph weights: (version 4) u32 atomic, u32 n, f32 weights[n]: right after the atomic's
+//                   record 3 when its geometry has morph targets
+//   21 movie frame: (version 4) u64 frame, u32 width, height, x, y, then width x height RGBA (alpha
+//                   set to 0x80): the Bink frame the movie player (RWMPEGPlayer, update
+//                   0x002c73b8) wrote this frame. It writes no draws: 0x002c7218 copies the movie
+//                   16 rows at a time out of Bink (0x004e0a40) and 0x002c6848 sends each strip as
+//                   an image transfer straight into the displayed frame buffer at x 0, y = its first
+//                   row. The strips are collected from 0x002c6848's arguments (a2 the strip's
+//                   pixels, a3 the width, t0 the rows, t1 the first row) and the frame is written at
+//                   the first camera update of each captured frame while a movie plays. A frame
+//                   record, not an asset: the ring keeps it in the frame's slot.
+//   20 uv transform: (version 4) u32 atomic, u32 n, then n x { u32 effect, f32 matrix[16] }: each
+//                   material's RpMatFX base UV transform (effect 5 or 6, the matrix it points to)
+//                   or effect 0 and zeros, written right after the atomic's record 3 when one of
+//                   its materials has one (FHQ2's ElectricSpark scrolls its rays' texture this
+//                   way). MatFX data is at material + _rpMatFXMaterialDataOffset ($gp + 0x1CC0,
+//                   from RpMatFXMaterialGetUVTransformMatrices 0x003f9e20): two 64-byte effects,
+//                   type at +0x20, a UV transform's base matrix pointer at +0.
 //   19 vu lights:   (version 4) u64 frame, u32 atomic, u32 first qword (0x3d6), u32 qwords (26),
 //                   then the qwords: VU1 data memory 0x3d6 to 0x3ef as the atomic's VU1 programs
 //                   find it, written after the atomic rendered when it differs from the last
@@ -95,6 +118,7 @@
 #include "../cwasset/scene_ring.h"
 
 #include "ps2_runtime.h"
+#include "runtime/ee_scheduler.h"
 #include "runtime/frame_dump.h"
 
 #include <algorithm>
@@ -139,7 +163,7 @@ namespace cw::host
         constexpr uint32_t kRwIm3DRenderIndexedPrimitive = 0x00439e60u;
         constexpr uint32_t kRwIm3DRenderPrimitive = 0x00439ff0u;
         constexpr uint32_t kMaxIm3DVertices = 8192u;
-        constexpr uint32_t kIm3DHandlerBlend = 0x0072C22Cu;
+        constexpr uint32_t kIm3DHandlerReturn = 0x00247d9cu; // after its jal RwIm3DTransform
         // CameraFilter's draw (called from CameraFilter::HandleEvents 0x002529b8): the same blend
         // switch as Im3DHandler, on its own field at +0x54; 3 is the frame minus the filter (GS
         // ALPHA 0xA1 set directly). BIO1's huts are darkened by a white grid at alpha 96 so.
@@ -169,12 +193,28 @@ namespace cw::host
             uint32_t vertices = 0, count = 0, flags = 0;
             float ltm[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
             bool valid = false;
+            int32_t handlerBlend = -1; // the Im3DHandler entry's blend, or -1 for other callers
         } g_im3d3;
         uint64_t g_im3dDraws = 0;
         int32_t g_filterBlend = -1; // the CameraFilter blend while its draw runs, else -1
         PS2Runtime::RecompiledFunction g_filterDraw = nullptr;
         uint32_t g_world = 0;               // the RpWorld lights were last added to
         uint32_t g_ptankOffsetAddress = 0;  // $gp + 0x21F0: _rpPTankAtomicDataOffset
+        uint32_t g_matfxOffsetAddress = 0;  // $gp + 0x1CC0: _rpMatFXMaterialDataOffset
+        uint32_t g_dmorphGeometryOffsetAddress = 0; // $gp + 0x1C8C: RpDMorph's geometry plugin offset
+        uint32_t g_dmorphAtomicOffsetAddress = 0;   // $gp + 0x1C98: RpDMorph's atomic plugin offset
+        constexpr uint32_t kMaxMorphTargets = 128u;
+        // Record 21: the movie frame being collected strip by strip, and the last complete one.
+        struct MovieImage
+        {
+            uint32_t width = 0, height = 0;
+            std::vector<uint8_t> rgba;
+        };
+        MovieImage g_movieBuilding, g_movie;
+        uint64_t g_movieFrame = 0; // the game frame the last complete movie frame was finished in
+        bool g_movieValid = false;
+        uint64_t g_cameraFrame = ~0ull; // the game frame of the last camera update
+        uint64_t g_movieOwnFrames = 0;  // movie frames written with a camera of their own (below)
         std::vector<uint8_t> g_lastLights;  // the last record 11 body of this frame (without the frame)
         // VU1 data memory 0x3c0 to 0x3ff as the light writers left it, in DMA order (record 19).
         uint8_t g_vu[kVuShadowQwords * 16] = {};
@@ -183,6 +223,7 @@ namespace cw::host
         uint64_t g_vuWrites = 0, g_vuSkipped = 0;
         PS2Runtime::RecompiledFunction g_openSetup = nullptr, g_gameLights = nullptr;
         uint64_t g_ptanks = 0;
+        uint64_t g_pendingDump = ~0ull; // a captured frame whose GS picture is still to be asked for
         uint32_t g_cameraUpdates = 0; // camera updates so far this frame
         std::unordered_set<uint32_t> g_rasters;
         uint32_t g_states[32] = {};
@@ -256,6 +297,7 @@ namespace cw::host
             g_frameRecords.insert(g_frameRecords.end(), payload, payload + size);
         }
         unsigned g_every = 1;
+        unsigned g_run = 1; // --capture-run: frames captured up to and including each Nth
         bool g_active = false; // inside a captured frame's camera update
         // Geometry addresses written, with a signature of what was there: a level load frees
         // geometries and puts others at the same addresses, so a changed signature writes the
@@ -314,7 +356,134 @@ namespace cw::host
 
         bool capturing()
         {
-            return (g_file || g_ring.isOpen()) && g_every != 0u && gameFrames() % g_every == 0u;
+            if (!(g_file || g_ring.isOpen()) || g_every == 0u)
+                return false;
+            const uint64_t phase = gameFrames() % g_every;
+            return phase == 0u || phase + g_run > g_every;
+        }
+
+        void writeMovie()
+        {
+            Writer w;
+            w.u64(gameFrames());
+            w.u32(g_movie.width);
+            w.u32(g_movie.height);
+            w.u32(0u);
+            w.u32(0u);
+            w.put(g_movie.rgba.data(), g_movie.rgba.size());
+            w.emit(21);
+        }
+
+        // RpDMorph's data for a geometry (faces: the lips): +0 target count, +4 the targets (64
+        // bytes each), +8 the weights now applied to the geometry's vertices. 0 without.
+        uint32_t morphData(const uint8_t *rdram, uint32_t geometry, uint32_t *targets)
+        {
+            const uint32_t offset = g_dmorphGeometryOffsetAddress ? rd32(rdram, g_dmorphGeometryOffsetAddress) : 0u;
+            if (offset == 0u || offset > 0x1000u || geometry == 0u)
+                return 0u;
+            const uint32_t data = rd32(rdram, geometry + offset);
+            if (data == 0u || data >= 0x02000000u)
+                return 0u;
+            const uint32_t n = rd32(rdram, data);
+            if (n == 0u || n > kMaxMorphTargets || rd32(rdram, data + 4u) == 0u)
+                return 0u;
+            *targets = n;
+            return data;
+        }
+
+        // Record 22: a geometry's delta morph targets as the render callback (0x003f7228) applies
+        // them. A target: +0x08 flags (2 positions, 0x10 normals, 8 prelit, 4 texture
+        // coordinates), +0x10 a run-length list (+0x14 its length in bytes: each byte is a run of
+        // bits 0..6 vertices, which have deltas when bit 7 is set), +0x20 position, +0x24 normal,
+        // +0x28 prelit and +0x2C texture coordinate deltas, one per vertex in a set run. Written
+        // once per geometry address and target list: the game rewrites a face's record 5 as it
+        // switches its lighting flag and texture between passes, and the targets (about 35 KB for
+        // Kim) would fill the ring's asset space.
+        std::unordered_map<uint32_t, uint64_t> g_morphTargets;
+        void writeMorphTargets(const uint8_t *rdram, uint32_t geometry)
+        {
+            uint32_t n = 0;
+            const uint32_t data = morphData(rdram, geometry, &n);
+            if (!data)
+                return;
+            const uint64_t identity = static_cast<uint64_t>(rd32(rdram, data + 4u)) << 32 | n;
+            if (const auto it = g_morphTargets.find(geometry); it != g_morphTargets.end() && it->second == identity)
+                return;
+            g_morphTargets[geometry] = identity;
+            Writer w;
+            w.u32(geometry);
+            w.u32(rd32(rdram, geometry + 0x14u)); // vertices
+            w.u32(n);
+            const uint32_t targets = rd32(rdram, data + 4u);
+            for (uint32_t t = 0; t < n; ++t)
+            {
+                const uint32_t target = targets + 64u * t;
+                const uint32_t flags = rd32(rdram, target + 0x08u);
+                const uint32_t rle = rd32(rdram, target + 0x10u);
+                uint32_t rleBytes = rd32(rdram, target + 0x14u);
+                if (rleBytes > 0x10000u)
+                    rleBytes = 0u;
+                std::vector<uint8_t> runs(rleBytes);
+                if (rleBytes)
+                    rdBytes(rdram, rle, runs.data(), rleBytes);
+                uint32_t deltas = 0;
+                for (const uint8_t r : runs)
+                    if (r & 0x80u)
+                        deltas += r & 0x7Fu;
+                w.u32(flags);
+                w.u32(rleBytes);
+                w.u32(deltas);
+                w.put(runs.data(), runs.size());
+                for (size_t pad = runs.size(); pad % 4u; ++pad)
+                    w.bytes.push_back(0u);
+                if (flags & 0x02u)
+                    w.mem(rdram, rd32(rdram, target + 0x20u), 12u * deltas);
+                if (flags & 0x10u)
+                    w.mem(rdram, rd32(rdram, target + 0x24u), 12u * deltas);
+                if (flags & 0x08u)
+                    w.mem(rdram, rd32(rdram, target + 0x28u), 4u * deltas);
+                if (flags & 0x04u)
+                    w.mem(rdram, rd32(rdram, target + 0x2Cu), 8u * deltas);
+            }
+            w.emit(22);
+        }
+
+        // Record 23, right after an atomic's record 3: its delta morph weights this frame (the
+        // atomic's own, RpDMorph atomic plugin +0, or the geometry's applied ones without).
+        void writeMorphWeights(const uint8_t *rdram, uint32_t atomic, uint32_t geometry)
+        {
+            uint32_t n = 0;
+            const uint32_t data = morphData(rdram, geometry, &n);
+            if (!data)
+                return;
+            const uint32_t offset = g_dmorphAtomicOffsetAddress ? rd32(rdram, g_dmorphAtomicOffsetAddress) : 0u;
+            uint32_t values = (offset != 0u && offset <= 0x1000u) ? rd32(rdram, atomic + offset) : 0u;
+            if (values == 0u || values >= 0x02000000u)
+                values = rd32(rdram, data + 8u);
+            if (values == 0u)
+                return;
+            Writer w;
+            w.u32(atomic);
+            w.u32(n);
+            w.mem(rdram, values, 4u * n);
+            w.emit(23);
+            // CW_LOG_MORPH=1: a morphing atomic's weights once a second of frames.
+            static const bool log = std::getenv("CW_LOG_MORPH") != nullptr;
+            static uint64_t lastLog = 0;
+            if (log && gameFrames() >= lastLog + 30u)
+            {
+                lastLog = gameFrames();
+                std::fprintf(stderr, "[morph] frame %llu atomic %08x geometry %08x skin %08x: %u targets:",
+                             static_cast<unsigned long long>(gameFrames()), atomic, geometry, rd32(rdram, atomic + 0x98u), n);
+                for (uint32_t i = 0; i < n && i < 24u; ++i)
+                {
+                    float f;
+                    const uint32_t bits = rd32(rdram, values + 4u * i);
+                    std::memcpy(&f, &bits, 4);
+                    std::fprintf(stderr, " %.2f", f);
+                }
+                std::fprintf(stderr, "\n");
+            }
         }
 
         void writeGeometry(const uint8_t *rdram, uint32_t geometry)
@@ -415,6 +584,13 @@ namespace cw::host
                 g_im3d3.count = getRegU32(ctx, 5);
                 const uint32_t ltm = getRegU32(ctx, 6);
                 g_im3d3.flags = getRegU32(ctx, 7);
+                // Im3DHandler (HandleEvents 0x00247b40) loops over its entries (0x28 bytes from
+                // 0x0072C210, $s2 the current one) and calls RwIm3DTransform from 0x00247d94; each
+                // entry has its own blend at +0x1C. Reading the first entry's for every draw drew
+                // WIN3's subtractive blood pools opaque (cyan).
+                g_im3d3.handlerBlend = getRegU32(ctx, 31) == kIm3DHandlerReturn
+                                           ? static_cast<int32_t>(rd32(rdram, getRegU32(ctx, 18) + 0x1Cu))
+                                           : -1;
                 static const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
                 if (ltm)
                     rdBytes(rdram, ltm, g_im3d3.ltm, 64);
@@ -444,10 +620,11 @@ namespace cw::host
             w.mem(rdram, g_im3d3.vertices, 36u * g_im3d3.count);
             if (numIndices)
                 w.mem(rdram, indices, 2u * numIndices);
-            // Im3DHandler's blend (HandleEvents 0x00247b40 switches on the u32 at 0x0072C22C): 0
-            // ONE/ZERO, 1 alpha, 2 additive, 3 subtractive (GS ALPHA 0xA1 set directly, FIX 0x80:
-            // the frame minus the decal, BIO1's cyan blood textures), 4 ZERO/ONE.
-            w.u32(rd32(rdram, kIm3DHandlerBlend));
+            // Im3DHandler's blend (HandleEvents 0x00247b40 switches on each entry's u32 at +0x1C,
+            // the first entry's at 0x0072C22C): 0 ONE/ZERO, 1 alpha, 2 additive, 3 subtractive (GS
+            // ALPHA 0xA1 set directly, FIX 0x80: the frame minus the decal, BIO1's and WIN3's cyan
+            // blood textures), 4 ZERO/ONE; -1 for the other callers of RwIm3DTransform.
+            w.u32(static_cast<uint32_t>(g_im3d3.handlerBlend));
             w.emit(14);
         }
 
@@ -653,6 +830,21 @@ namespace cw::host
             static uint64_t lastFrame = ~0ull;
             if (gameFrames() != lastFrame)
             {
+                // The GS picture of a captured frame (below): asked for here, at the first camera
+                // update CW_DUMP_DELAY frames later (default 2), and taken from the first
+                // presentation made at this vsync or later. RenderWare sends a frame's DMA while
+                // the EE works on the next and flips to it after that, so the picture shown when
+                // a frame begins is two to three game frames older at 60 fps (2026-11-30: WIN3
+                // matched the capture three frames back, FHQ2's flickering lamp two).
+                static const uint64_t delay = [] {
+                    const char *d = std::getenv("CW_DUMP_DELAY");
+                    return d && *d ? std::strtoull(d, nullptr, 10) : 2ull;
+                }();
+                if (g_pendingDump != ~0ull && gameFrames() >= g_pendingDump + delay)
+                {
+                    ps2x::frame_dump::request(g_pendingDump, 1u, runtime->eeScheduler().currentVSyncTick());
+                    g_pendingDump = ~0ull;
+                }
                 lastFrame = gameFrames();
                 g_frameHierarchies.clear();
                 g_lastLights.clear();
@@ -660,18 +852,18 @@ namespace cw::host
                 g_cameraUpdates = 0;
             }
             ++g_cameraUpdates;
+            g_cameraFrame = gameFrames();
             g_active = capturing();
             if (!g_active)
                 return;
             // R7: with PS2X_DUMP_FRAMES_DIR set, the GS picture of each captured frame is saved as
             // g<frame>_0.png, so a native render pairs with the game's own picture of the same
-            // frame. The first upload after the frame's first camera update is that frame's
-            // picture (BIO1, 2026-11-20: k = 0 matched best of 0 to 2).
+            // frame: requested at the next frame's first camera update (above).
             if (g_cameraUpdates == 1u)
             {
                 static const bool dumps = std::getenv("PS2X_DUMP_FRAMES_DIR") != nullptr;
-                if (dumps)
-                    ps2x::frame_dump::request(gameFrames(), 1u);
+                if (dumps && gameFrames() % g_every == 0u)
+                    g_pendingDump = gameFrames();
                 // Record 15: what the game shows besides the scene (a Bink movie plays: in the
                 // game the native picture steps aside, so R7's scoring leaves the frame out).
                 Writer flags;
@@ -694,6 +886,9 @@ namespace cw::host
             w.mem(rdram, camera + 0x80u, 12);
             w.u32(rd32(rdram, camera + 0x14u)); // projection: 1 perspective, 2 parallel (menus)
             w.emit(1);
+            // The movie on screen (record 21): the last frame Bink gave, while a movie plays.
+            if (g_cameraUpdates == 1u && g_movieValid && moviePlaying() && gameFrames() - g_movieFrame < 8u)
+                writeMovie();
             // A picture drawn on an earlier frame and still on screen (see g_pictures).
             if (g_cameraUpdates == 1u && !g_pictures.empty() && g_pictureFrame != gameFrames() &&
                 g_atomicRenders == g_rendersAtPictures)
@@ -807,6 +1002,55 @@ namespace cw::host
             g_addLight(rdram, ctx, runtime);
         }
 
+        // Record 20: the materials' MatFX base UV transforms, when any material of the atomic has one.
+        void writeUvTransforms(const uint8_t *rdram, uint32_t atomic, uint32_t geometry)
+        {
+            const uint32_t offset = g_matfxOffsetAddress ? rd32(rdram, g_matfxOffsetAddress) : 0u;
+            if (offset == 0u || offset > 0x1000u)
+                return;
+            const uint32_t list = rd32(rdram, geometry + 0x20u);
+            uint32_t count = rd32(rdram, geometry + 0x24u);
+            if (count > kMaxMaterials)
+                count = kMaxMaterials;
+            uint32_t matrices[kMaxMaterials] = {};
+            uint32_t effects[kMaxMaterials] = {};
+            bool any = false;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                const uint32_t material = rd32(rdram, list + i * 4u);
+                const uint32_t data = material ? rd32(rdram, material + offset) : 0u;
+                if (data == 0u || data >= 0x02000000u)
+                    continue;
+                for (uint32_t e = 0; e < 2u; ++e)
+                {
+                    const uint32_t type = rd32(rdram, data + e * 64u + 0x20u);
+                    const uint32_t matrix = rd32(rdram, data + e * 64u);
+                    if ((type == 5u || type == 6u) && matrix && matrix < 0x02000000u)
+                    {
+                        effects[i] = type;
+                        matrices[i] = matrix;
+                        any = true;
+                        break;
+                    }
+                }
+            }
+            if (!any)
+                return;
+            Writer w;
+            w.u32(atomic);
+            w.u32(count);
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                w.u32(effects[i]);
+                if (matrices[i])
+                    w.mem(rdram, matrices[i], 64);
+                else
+                    for (int k = 0; k < 16; ++k)
+                        w.u32(0u);
+            }
+            w.emit(20);
+        }
+
         // Record 3 (and what goes before it) for an atomic about to render. Called with g_mutex
         // held, inside a captured camera update.
         void writeAtomic(uint8_t *rdram, R5900Context *ctx, uint32_t atomic, uint32_t ra)
@@ -815,11 +1059,19 @@ namespace cw::host
                     ++g_atomics;
                     if (g_ptankOffsetAddress == 0u)
                         g_ptankOffsetAddress = getRegU32(ctx, 28) + 0x21F0u;
+                    if (g_matfxOffsetAddress == 0u)
+                        g_matfxOffsetAddress = getRegU32(ctx, 28) + 0x1CC0u;
+                    if (g_dmorphGeometryOffsetAddress == 0u)
+                    {
+                        g_dmorphGeometryOffsetAddress = getRegU32(ctx, 28) + 0x1C8Cu;
+                        g_dmorphAtomicOffsetAddress = getRegU32(ctx, 28) + 0x1C98u;
+                    }
                     writeLights(rdram);
                     writePTank(rdram, atomic);
                     const uint32_t geometry = rd32(rdram, atomic + 0x18u);
                     const uint32_t frame = rd32(rdram, atomic + 0x04u);
                     writeGeometry(rdram, geometry);
+                    writeMorphTargets(rdram, geometry);
                     if (g_callers.insert(ra).second)
                     {
                         Writer c;
@@ -858,6 +1110,8 @@ namespace cw::host
                         }
                     }
                     w.emit(3);
+                    writeUvTransforms(rdram, atomic, geometry);
+                    writeMorphWeights(rdram, atomic, geometry);
                     // A skinned atomic's hierarchy (RpSkin's plugin pointer, atomic + 0x98) as the
                     // renderer sees it now: the matrices right after RpHAnimHierarchyUpdateMatrices
                     // carry no translations yet, so the render-time copy is the one to draw with.
@@ -1108,6 +1362,97 @@ namespace cw::host
                 writeHierarchy(rdram, hierarchy);
         }
 
+        // The movie player's strip and frame uploads (record 21).
+        constexpr uint32_t kMovieStrip = 0x002c6848u, kMovieFrame = 0x002c7218u;
+        PS2Runtime::RecompiledFunction g_movieStrip = nullptr, g_movieFrameUpload = nullptr;
+
+        void movieStripHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t pixels = getRegU32(ctx, 6) & 0x1FFFFFFFu, width = getRegU32(ctx, 7);
+            const uint32_t rows = getRegU32(ctx, 8), first = getRegU32(ctx, 9);
+            if ((g_file || g_ring.isOpen()) && width && width <= 1024u && rows && rows <= 64u && first < 1024u)
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                MovieImage &m = g_movieBuilding;
+                if (m.width != width)
+                {
+                    m.width = width;
+                    m.height = 0;
+                    m.rgba.clear();
+                }
+                const uint32_t end = std::min(first + rows, 1024u);
+                if (end > m.height)
+                {
+                    m.height = end;
+                    m.rgba.resize(4ull * width * end);
+                }
+                for (uint32_t y = first; y < end; ++y)
+                {
+                    uint8_t *row = m.rgba.data() + 4ull * width * y;
+                    if (const uint8_t *src = getConstMemPtr(rdram, pixels + 4u * width * (y - first)))
+                        std::memcpy(row, src, 4ull * width);
+                    for (uint32_t x = 0; x < width; ++x)
+                        row[4u * x + 3u] = 0x80u; // written into the frame buffer: no blending
+                }
+            }
+            g_movieStrip(rdram, ctx, runtime);
+        }
+
+        // The intro movies run without camera updates (a 45 s boot run captured two frames): the
+        // frame clock moves, but no record 1 starts the frame, so readers skip it. When the frame
+        // before had no camera update, the movie frame is written with a camera of its own: a plain
+        // 640x448 parallel camera (record 1, camera 0), record 15 and record 21. Called with
+        // g_mutex held.
+        void writeMovieOwnFrame()
+        {
+            ++g_movieOwnFrames;
+            Writer flags;
+            flags.u64(gameFrames());
+            flags.u32(1u);
+            flags.emit(15);
+            Writer cam;
+            cam.u64(gameFrames());
+            cam.u32(0u); // no RwCamera
+            cam.u32(0u);
+            cam.u32(640u);
+            cam.u32(448u);
+            const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+            cam.put(identity, sizeof identity); // view
+            cam.put(identity, sizeof identity); // LTM
+            const float rest[7] = {1, 1, 0, 0, 0.1f, 100.f, 100.f}; // window, offset, near, far, fog
+            cam.put(rest, sizeof rest);
+            cam.u32(2u); // parallel
+            cam.emit(1);
+            writeMovie();
+        }
+
+        void movieFrameHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t bink = rd32(rdram, getRegU32(ctx, 4) + 0x6Cu);
+            g_movieFrameUpload(rdram, ctx, runtime);
+            std::lock_guard<std::mutex> lock(g_mutex);
+            const uint32_t height = bink ? rd32(rdram, bink + 4u) : 0u;
+            MovieImage &m = g_movieBuilding;
+            static const bool logMovie = std::getenv("CW_LOG_MOVIE") != nullptr;
+            static uint64_t calls = 0;
+            if (logMovie && (++calls % 30u) == 1u)
+                std::fprintf(stderr, "[movie] frame upload %llu: clock %llu, playing %d, bink %08x %ux%u, built %ux%u, ring %d, own frames %llu\n",
+                             static_cast<unsigned long long>(calls), static_cast<unsigned long long>(gameFrames()),
+                             moviePlaying() ? 1 : 0, bink, bink ? rd32(rdram, bink) : 0u, height, m.width, m.height,
+                             g_ring.isOpen() ? 1 : 0, static_cast<unsigned long long>(g_movieOwnFrames));
+            if (m.width && m.height && height && height <= m.height)
+            {
+                m.height = height;
+                m.rgba.resize(4ull * m.width * height);
+                g_movie = m;
+                g_movieFrame = gameFrames();
+                g_movieValid = true;
+                if (moviePlaying() && capturing() && g_cameraFrame != gameFrames() &&
+                    g_cameraFrame + 1u != gameFrames())
+                    writeMovieOwnFrame();
+            }
+        }
+
         bool wrap(PS2Runtime &runtime, uint32_t address, PS2Runtime::RecompiledFunction &original,
                   PS2Runtime::RecompiledFunction hook, const char *name)
         {
@@ -1153,7 +1498,9 @@ namespace cw::host
                         wrap(runtime, kRwRasterRenderScaled, g_rasterRenderScaled, rasterRenderScaledHook,
                              "RwRasterRenderScaled") &&
                         wrap(runtime, kOpenVU1SetupPktNew, g_openSetup, openSetupHook, "openVU1SetupPktNew") &&
-                        wrap(runtime, kGameLightUpload, g_gameLights, gameLightsHook, "game light upload");
+                        wrap(runtime, kGameLightUpload, g_gameLights, gameLightsHook, "game light upload") &&
+                        wrap(runtime, kMovieStrip, g_movieStrip, movieStripHook, "movie strip upload") &&
+                        wrap(runtime, kMovieFrame, g_movieFrameUpload, movieFrameHook, "movie frame upload");
             std::atexit([] { closeSceneCapture(); });
             if (!ok)
                 std::fprintf(stderr, "[scene] some hooks missing\n");
@@ -1161,7 +1508,7 @@ namespace cw::host
         }
     }
 
-    bool installSceneCapture(PS2Runtime &runtime, const std::string &path, unsigned every)
+    bool installSceneCapture(PS2Runtime &runtime, const std::string &path, unsigned every, unsigned run)
     {
         {
             std::lock_guard<std::mutex> lock(g_mutex);
@@ -1171,12 +1518,15 @@ namespace cw::host
             static char buffer[1 << 20];
             std::setvbuf(g_file, buffer, _IOFBF, sizeof buffer);
             if (!g_ring.isOpen())
+            {
                 g_every = every ? every : 1u;
+                g_run = run ? (run < g_every ? run : g_every) : 1u;
+            }
             const uint32_t header[2] = {0x43535743u /* "CWSC" */, 4u};
             std::fwrite(header, 4, 2, g_file);
         }
         const bool ok = installHooks(runtime);
-        std::fprintf(stderr, "[scene] capturing to %s, every %u frame(s)\n", path.c_str(), g_every);
+        std::fprintf(stderr, "[scene] capturing to %s, every %u frame(s), runs of %u\n", path.c_str(), g_every, g_run);
         return ok;
     }
 

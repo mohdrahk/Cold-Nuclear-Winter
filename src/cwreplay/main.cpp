@@ -1,9 +1,10 @@
 // cwreplay: R2 of docs/NATIVE_PORT.md. Draws a scene capture (src/host/scene_capture.cpp) with
-// the game's own geometry and textures from the player's disc, on SDL3 GPU (Vulkan), the way
-// Burnout 3 Native's b3replay draws its captures. A viewer for the native renderer's work.
+// the game's own geometry and textures from the player's disc, on SDL3 GPU (Vulkan, or Direct3D 12
+// when Vulkan can't start), the way Burnout 3 Native's b3replay draws its captures. A viewer for
+// the native renderer's work.
 //
 //   cwreplay --disc ISO --level LEVELS/PS2/PRBR.DFF --capture FILE [--frame N]
-//            [--offscreen OUT.bmp] [--scale S]
+//            [--offscreen OUT.bmp] [--scale S] [--gpu vulkan|direct3d12]
 //
 // Window: Left/Right step through the captured frames, Escape quits.
 // --offscreen draws one frame without a window and writes a BMP (for checks).
@@ -12,6 +13,9 @@
 #include "cwasset/scene_ring.h"
 #include "cwreplay/embed.h"
 #include "runtime/disc/disc.h"
+#ifdef CW_D3D12
+#include "cwreplay/shader_d3d.h"
+#endif
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_gpu.h>
@@ -24,6 +28,7 @@
 #include <deque>
 #include <stdexcept>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <set>
@@ -65,6 +70,7 @@ layout(set = 1, binding = 1) uniform VertexLights
     vec4 dirDir[4], dirCol[4];
     vec4 ptPos[8], ptCol[8], ptDir[8];
     vec4 fog, fogRange, env;
+    vec4 uvx, uvy; // RpMatFX base UV transform: u' = dot(uvx.xyz, (u, v, 1)), v' likewise; uvy.w 1 when on
 } L;
 void main()
 {
@@ -85,11 +91,15 @@ void main()
     // The GS samples a pixel at its whole coordinate, the GPU at its centre: half a game pixel
     // right and down puts the picture where the GS puts it (extra.y, z: 1 / the camera's size).
     gl_Position.xy += vec2(extra.y, -extra.z) * gl_Position.w;
-    uv = inUv;
+    uv = L.uvy.w > 0.5 ? vec2(dot(L.uvx.xyz, vec3(inUv, 1.0)), dot(L.uvy.xyz, vec3(inUv, 1.0))) : inUv;
     uv2 = inUv2;
     viewDepth = z;
     normal = mat3(model) * inNormal;
     vcolour = inColour;
+    // env.z 3: the GS's vertex colour, prelit times the material colour in whole steps of its
+    // 0..128 scale (the VU program's FTOI0).
+    if (L.env.z > 2.5)
+        vcolour.rgb = floor(inColour.rgb * L.materialColour.rgb * 128.0) / 128.0;
     // MatFX environment map (librw's matfx_env.vert): the normal in camera space, x and y
     // scaled to 0..1.
     vec3 en = dot(normal, normal) > 1e-8 ? normalize(normal) : vec3(0.0);
@@ -129,6 +139,25 @@ void main()
 }
 )";
 
+    // The same with the 2D layer's depth: the game's Im2D z (0 to 65535, larger nearer, GS
+    // ZTST GEQUAL) as 1 - z / 65535, tested LESS_OR_EQUAL against the 2D depth buffer.
+    const char *kVertexShader2DZ = R"(#version 450
+layout(location = 0) in vec2 inPos;
+layout(location = 1) in vec2 inUv;
+layout(location = 2) in vec4 inColour;
+layout(location = 3) in float inDepth;
+layout(location = 0) out vec2 uv;
+layout(location = 1) out vec4 colour;
+void main()
+{
+    gl_Position = vec4(inPos, inDepth, 1.0);
+    uv = inUv;
+    colour = inColour;
+}
+)";
+
+    constexpr uint32_t kFloats2D = 9; // prepare2D's vertex: x, y, u, v, r, g, b, a, depth
+
     const char *kFragmentShader2D = R"(#version 450
 layout(location = 0) in vec2 uv;
 layout(location = 1) in vec4 colour;
@@ -137,6 +166,73 @@ layout(set = 2, binding = 0) uniform sampler2D tex;
 void main()
 {
     outColour = texture(tex, uv) * colour;
+}
+)";
+
+    // Shadows (docs/NATIVE_PORT.md, "Shadows"). A caster is drawn into its 128x128 shadow target
+    // in its material's colour alone: the game sets it to black with the shadow's strength as
+    // alpha (0xe6 to 0xfb) and pipeline 0xb18774 (0xb187a8 skinned) draws it untextured, unlit.
+    const char *kFragmentShaderCaster = R"(#version 450
+layout(location = 0) out vec4 colour;
+layout(set = 3, binding = 0) uniform Material
+{
+    vec4 materialColour;
+};
+void main()
+{
+    colour = materialColour;
+}
+)";
+
+    // A receiver (custom B, VU1 entry 0x590, pipeline 0xb1897c) draws the room again with S, T, Q
+    // from a texture matrix (VU1 0x3ca..0x3cd): the shadow camera's perspective projection of the
+    // vertex. ALPHA 0x89 (Cd x As) multiplies the frame by the target's alpha. Q is the depth
+    // clamped at 0, so nothing behind the shadow camera gets a shadow, and a face the light is
+    // behind (its plane test against VU1 0x3ce) is left out.
+    const char *kFragmentShaderReceiver = R"(#version 450
+layout(location = 0) in vec2 uv; // unused: Direct3D 12 links stages by register, see shader_d3d.h
+layout(location = 1) in vec3 world;
+layout(location = 0) out vec4 colour;
+layout(set = 2, binding = 0) uniform sampler2D shadowTex;
+layout(set = 3, binding = 0) uniform Shadow
+{
+    vec4 right, up, at, pos; // the shadow camera's LTM
+    vec4 params;             // view window x, y; half a target pixel in clip space x, y
+    vec4 eye;                // the main camera's position; w: the face rule (below)
+    vec4 centre;             // the caster's centre (VU1 0x3ce; the light, 0x3cf, is pos)
+};
+void main()
+{
+    // Custom B leaves a triangle out only when both the caster's centre and the light are behind
+    // its front (w 1, the default; 2 takes the other winding as the front). w 0 turns the normal
+    // to the viewer and needs the light in front: CAR2 and BIO1 the same, PRBR's shadows on walls
+    // facing the caster missing (CWREPLAY_SHADOW_FACE).
+    vec3 n = cross(dFdx(world), dFdy(world));
+    bool lit;
+    if (eye.w < 0.5)
+    {
+        if (dot(n, eye.xyz - world) < 0.0)
+            n = -n;
+        lit = dot(n, pos.xyz - world) > 0.0;
+    }
+    else
+    {
+        if (dot(n, eye.xyz - world) < 0.0)
+            n = -n;
+        if (gl_FrontFacing == (eye.w > 1.5))
+            n = -n;
+        lit = dot(n, pos.xyz - world) > 0.0 || dot(n, centre.xyz - world) > 0.0;
+    }
+    vec3 d = world - pos.xyz;
+    float x = dot(d, right.xyz), y = dot(d, up.xyz), z = dot(d, at.xyz);
+    float a = 1.0;
+    if (z > 1e-3 && lit)
+    {
+        // As the vertex shader projects a camera, so the target lines up with what it drew.
+        vec2 ndc = vec2(-x / (z * params.x), y / (z * params.y)) + vec2(params.z, -params.w);
+        a = texture(shadowTex, vec2(0.5 + 0.5 * ndc.x, 0.5 - 0.5 * ndc.y)).a;
+    }
+    colour = vec4(0.0, 0.0, 0.0, a);
 }
 )";
 
@@ -162,7 +258,8 @@ layout(set = 3, binding = 0) uniform Material
                          // y: 1 to use the vertex colour (prelit, particles); z, w: the
                          // material's ambient and diffuse surface properties
     vec4 ambient;        // the ambient lights, summed
-    vec4 counts;         // x: directional lights, y: point and spot lights
+    vec4 counts;         // x: directional lights, y: point and spot lights; z: 1 or 2 to drop
+                         // the faces of one winding (RenderWare's back-face culling, see below)
     vec4 dirDir[4];      // direction the light shines (its frame's at vector)
     vec4 dirCol[4];
     vec4 ptPos[8];       // position, radius
@@ -175,9 +272,13 @@ layout(set = 3, binding = 0) uniform Material
 };
 void main()
 {
+    if ((counts.z > 0.5 && counts.z < 1.5 && !gl_FrontFacing) || (counts.z > 1.5 && gl_FrontFacing))
+        discard;
     if (viewDepth < mode.w)
         discard; // nearer than the game's near plane for this pass: the game clips it
-    vec4 t = texture(tex, uv) * materialColour;
+    // env.z 3: the material colour is already in the vertex colour (above), which the GS
+    // interpolates and truncates per pixel.
+    vec4 t = texture(tex, uv) * (env.z > 2.5 ? vec4(1.0, 1.0, 1.0, materialColour.a) : materialColour);
     float textureAlpha = t.a;
     if (mode.y < 0.5)
     {
@@ -188,6 +289,8 @@ void main()
         t.a = 1.0;
     }
     vec4 vc = lighting.y > 0.5 ? vcolour : vec4(1.0);
+    if (env.z > 2.5)
+        vc.rgb = lighting.y > 0.5 ? floor(vcolour.rgb * 128.0) / 128.0 : floor(materialColour.rgb * 128.0) / 128.0;
     vec3 rgb;
     // RenderWare's lighting (rpGEOMETRYLIGHT): prelit colour, plus ambient times the material's
     // ambient, plus each light times the material's diffuse; directional lights by the normal;
@@ -281,9 +384,14 @@ void main()
         long frame = -1;
         std::string frames; // --frames all | a,b,c (offscreen, several frames)
         bool follow = false; // --follow: keep reading a capture the game is writing (R5)
+        // --runs: the capture holds runs of consecutive frames (coldwinter --capture-run); a frame
+        // the next game frame follows is drawn only as the post pass's history, and the last of
+        // each run is primed from the first and saved (docs/NATIVE_PORT.md, "Runs").
+        bool runs = false;
         std::string live;    // --live [NAME]: draw the running game from its shared memory ring (R5)
         std::string between; // --interpolate A,B,T: offscreen, frame A moved T of the way to B
         int scale = 2;
+        std::string gpu; // --gpu vulkan|direct3d12, else CWREPLAY_GPU; either falls back to the other
     };
 
     // Errors end the viewer's loop, not the process: inside the game (cw-native.dll) an exit
@@ -293,7 +401,11 @@ void main()
         throw std::runtime_error(message);
     }
 
-    std::vector<uint8_t> spirv(shaderc_compiler_t compiler, const char *source, shaderc_shader_kind kind, const char *name)
+    // The shader bytes the GPU device takes: SPIR-V for Vulkan, DXBC for Direct3D 12 (set with the
+    // device, below).
+    SDL_GPUShaderFormat g_shaderFormat = SDL_GPU_SHADERFORMAT_SPIRV;
+
+    std::vector<uint8_t> shaderBytes(shaderc_compiler_t compiler, const char *source, shaderc_shader_kind kind, const char *name)
     {
         shaderc_compilation_result_t r =
             shaderc_compile_into_spv(compiler, source, std::strlen(source), kind, name, "main", nullptr);
@@ -302,6 +414,15 @@ void main()
         const auto *bytes = reinterpret_cast<const uint8_t *>(shaderc_result_get_bytes(r));
         std::vector<uint8_t> out(bytes, bytes + shaderc_result_get_length(r));
         shaderc_result_release(r);
+#ifdef CW_D3D12
+        if (g_shaderFormat == SDL_GPU_SHADERFORMAT_DXBC)
+        {
+            std::string error;
+            out = cw::replay::spirvToDxbc(out, kind == shaderc_glsl_vertex_shader, name, error);
+            if (out.empty())
+                fail(std::string("shader ") + name + ": " + error);
+        }
+#endif
         return out;
     }
 
@@ -324,6 +445,7 @@ void main()
         float fog[4];
         float fogRange[4];
         float env[4];
+        float uvx[4], uvy[4]; // the vertex stage's MatFX UV transform (record 20)
     };
 
     // One disc geometry on the GPU: its vertices expanded per triangle, grouped by material.
@@ -344,6 +466,7 @@ void main()
             uint16_t material; // index in the geometry, for the captured material colours
             SDL_GPUTexture *envMap = nullptr; // MatFX environment map, nullptr without
             float envCoefficient = 0.f;
+            SDL_GPUTexture *additiveDual = nullptr; // an additive MatFX dual pass, nullptr without
         };
         bool lit = false;    // rpGEOMETRYLIGHT
         bool prelit = false; // per-vertex prelit colours
@@ -417,6 +540,8 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
             o.frames = value();
         else if (a == "--follow")
             o.follow = true;
+        else if (a == "--runs")
+            o.runs = true;
         else if (a == "--interpolate")
             o.between = value();
         else if (a == "--live")
@@ -427,9 +552,16 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
             o.offscreen = value();
         else if (a == "--scale")
             o.scale = std::max(1, std::stoi(value()));
+        else if (a == "--gpu")
+            o.gpu = value();
         else
             fail("unknown option " + a);
     }
+    if (o.gpu.empty())
+        if (const char *g = std::getenv("CWREPLAY_GPU"))
+            o.gpu = g;
+    if (!o.gpu.empty() && o.gpu != "vulkan" && o.gpu != "direct3d12")
+        fail("--gpu: vulkan or direct3d12, not " + o.gpu);
     if (embed)
     {
         // Inside the game: live, and the level files come from the game as it opens them.
@@ -439,7 +571,7 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
     }
     if (o.disc.empty() || (o.capture.empty() && o.live.empty()))
         fail("usage: cwreplay --disc ISO (--capture FILE | --live [NAME]) [--level PATH] [--frame N] "
-             "[--offscreen OUT.bmp] [--scale S]");
+             "[--offscreen OUT.bmp] [--scale S] [--gpu vulkan|direct3d12]");
 
     // ---- data
     std::string error;
@@ -505,7 +637,9 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
                     return &a;
         return nullptr;
     };
-    auto matchAny = [&](const cw::asset::CaptureGeometry &g) -> const cw::asset::Geometry *
+    // waiting (if given): set, and nullptr returned, when several disc copies fit and no atomic in
+    // the frames held draws the geometry yet, so there is nothing to tell the copies apart by.
+    auto matchAny = [&](const cw::asset::CaptureGeometry &g, bool *waiting = nullptr) -> const cw::asset::Geometry *
     {
         std::vector<const cw::asset::Geometry *> same;
         for (const auto &l : levels)
@@ -560,6 +694,11 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
                 }
                 if (best)
                     return best;
+            }
+            else if (waiting)
+            {
+                *waiting = true;
+                return nullptr;
             }
         if (!same.empty())
             return same.front();
@@ -661,12 +800,8 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
     // SDL's GPU API needs the video subsystem even without a window (offscreen).
     if (!SDL_Init(SDL_INIT_VIDEO))
         fail(std::string("SDL_Init: ") + SDL_GetError());
-    SDL_GPUDevice *device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, false, "vulkan");
-    if (!device)
-        fail(std::string("SDL_CreateGPUDevice: ") + SDL_GetError());
     const int width = 640 * o.scale, height = 448 * o.scale;
     SDL_Window *window = nullptr;
-    SDL_GPUTextureFormat colourFormat = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
     if (embed)
     {
         // The child window cw-native.dll made over the game's window.
@@ -674,27 +809,69 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
         SDL_SetPointerProperty(props, SDL_PROP_WINDOW_CREATE_WIN32_HWND_POINTER, embed->window);
         window = SDL_CreateWindowWithProperties(props);
         SDL_DestroyProperties(props);
-        if (!window || !SDL_ClaimWindowForGPUDevice(device, window))
-            fail(std::string("window: ") + SDL_GetError());
-        colourFormat = SDL_GetGPUSwapchainTextureFormat(device, window);
     }
     else if (o.offscreen.empty())
-    {
         window = SDL_CreateWindow("cwreplay", width, height, 0);
-        if (!window || !SDL_ClaimWindowForGPUDevice(device, window))
-            fail(std::string("window: ") + SDL_GetError());
-        colourFormat = SDL_GetGPUSwapchainTextureFormat(device, window);
+    if ((embed || o.offscreen.empty()) && !window)
+        fail(std::string("window: ") + SDL_GetError());
+    // Vulkan by name, as tested; Direct3D 12 when no Vulkan device starts or it can't claim the
+    // window (no Vulkan driver, a broken one). --gpu or CWREPLAY_GPU puts one first; the other is
+    // still tried after it. Direct3D 12 needs the build's SPIRV-Cross and d3dcompiler_47.dll.
+    std::vector<std::string> drivers = {"vulkan", "direct3d12"};
+    if (o.gpu == "direct3d12")
+        std::swap(drivers[0], drivers[1]);
+    SDL_GPUDevice *device = nullptr;
+    std::string failures;
+    for (const std::string &driver : drivers)
+    {
+        const bool d3d = driver == "direct3d12";
+#ifdef CW_D3D12
+        if (d3d && !cw::replay::d3dShaderCompilerAvailable())
+        {
+            failures += "; direct3d12: d3dcompiler_47.dll not found";
+            continue;
+        }
+#else
+        if (d3d)
+            continue;
+#endif
+        const SDL_GPUShaderFormat format = d3d ? SDL_GPU_SHADERFORMAT_DXBC : SDL_GPU_SHADERFORMAT_SPIRV;
+        device = SDL_CreateGPUDevice(format, false, driver.c_str());
+        if (device && window && !SDL_ClaimWindowForGPUDevice(device, window))
+        {
+            failures += "; " + driver + " window: " + SDL_GetError();
+            SDL_DestroyGPUDevice(device);
+            device = nullptr;
+            continue;
+        }
+        if (device)
+        {
+            g_shaderFormat = format;
+            break;
+        }
+        failures += "; " + driver + ": " + SDL_GetError();
     }
+    if (!device)
+        fail("no GPU device" + failures);
+    {
+        const std::string line = std::string("gpu: ") + SDL_GetGPUDeviceDriver(device) +
+                                 (failures.empty() ? "" : " (" + failures.substr(2) + ")");
+        std::printf("%s\n", line.c_str());
+        if (embed && embed->log)
+            embed->log(embed->context, line.c_str());
+    }
+    const SDL_GPUTextureFormat colourFormat =
+        window ? SDL_GetGPUSwapchainTextureFormat(device, window) : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
 
     shaderc_compiler_t compiler = shaderc_compiler_initialize();
-    const auto vs = spirv(compiler, kVertexShader, shaderc_glsl_vertex_shader, "cwreplay.vert");
-    const auto fs = spirv(compiler, kFragmentShader, shaderc_glsl_fragment_shader, "cwreplay.frag");
+    const auto vs = shaderBytes(compiler, kVertexShader, shaderc_glsl_vertex_shader, "cwreplay.vert");
+    const auto fs = shaderBytes(compiler, kFragmentShader, shaderc_glsl_fragment_shader, "cwreplay.frag");
     shaderc_compiler_release(compiler);
     SDL_GPUShaderCreateInfo vsi{};
     vsi.code_size = vs.size();
     vsi.code = vs.data();
     vsi.entrypoint = "main";
-    vsi.format = SDL_GPU_SHADERFORMAT_SPIRV;
+    vsi.format = g_shaderFormat;
     vsi.stage = SDL_GPU_SHADERSTAGE_VERTEX;
     vsi.num_uniform_buffers = 2;
     SDL_GPUShaderCreateInfo fsi = vsi;
@@ -784,8 +961,9 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
 
     // 2D pipelines: no depth test, alpha blend / additive / opaque as the game set them.
     shaderc_compiler_t compiler2D = shaderc_compiler_initialize();
-    const auto vs2 = spirv(compiler2D, kVertexShader2D, shaderc_glsl_vertex_shader, "cwreplay2d.vert");
-    const auto fs2 = spirv(compiler2D, kFragmentShader2D, shaderc_glsl_fragment_shader, "cwreplay2d.frag");
+    const auto vs2 = shaderBytes(compiler2D, kVertexShader2D, shaderc_glsl_vertex_shader, "cwreplay2d.vert");
+    const auto fs2 = shaderBytes(compiler2D, kFragmentShader2D, shaderc_glsl_fragment_shader, "cwreplay2d.frag");
+    const auto vs2z = shaderBytes(compiler2D, kVertexShader2DZ, shaderc_glsl_vertex_shader, "cwreplay2dz.vert");
     shaderc_compiler_release(compiler2D);
     SDL_GPUShaderCreateInfo vsi2 = vsi;
     vsi2.code_size = vs2.size();
@@ -798,6 +976,10 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
     fsi2.num_uniform_buffers = 0;
     SDL_GPUShader *vshader2 = SDL_CreateGPUShader(device, &vsi2);
     SDL_GPUShader *fshader2 = SDL_CreateGPUShader(device, &fsi2);
+    SDL_GPUShaderCreateInfo vsi2z = vsi2;
+    vsi2z.code_size = vs2z.size();
+    vsi2z.code = vs2z.data();
+    SDL_GPUShader *vshader2z = SDL_CreateGPUShader(device, &vsi2z);
     SDL_GPUVertexBufferDescription vbd2{};
     vbd2.pitch = 8 * sizeof(float);
     vbd2.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
@@ -805,16 +987,23 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
     attrs2[0] = {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, 0};
     attrs2[1] = {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, 8};
     attrs2[2] = {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 16};
-    auto make2D = [&](const SDL_GPUColorTargetDescription &target)
+    // prepare2D's vertices carry the game's z as a ninth float (kFloats2D); the game window's
+    // overlay quad has eight.
+    SDL_GPUVertexBufferDescription vbd2z = vbd2;
+    vbd2z.pitch = kFloats2D * sizeof(float);
+    SDL_GPUVertexAttribute attrs2z[4]{attrs2[0], attrs2[1], attrs2[2], {3, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT, 32}};
+    auto make2D = [&](const SDL_GPUColorTargetDescription &target, bool withZ = true, bool zTest = false,
+                      bool zWrite = false)
     {
         SDL_GPUGraphicsPipelineCreateInfo p = pci;
-        p.vertex_shader = vshader2;
+        p.vertex_shader = withZ ? vshader2z : vshader2;
         p.fragment_shader = fshader2;
-        p.vertex_input_state.vertex_buffer_descriptions = &vbd2;
-        p.vertex_input_state.vertex_attributes = attrs2;
-        p.vertex_input_state.num_vertex_attributes = 3;
-        p.depth_stencil_state.enable_depth_test = false;
-        p.depth_stencil_state.enable_depth_write = false;
+        p.vertex_input_state.vertex_buffer_descriptions = withZ ? &vbd2z : &vbd2;
+        p.vertex_input_state.vertex_attributes = withZ ? attrs2z : attrs2;
+        p.vertex_input_state.num_vertex_attributes = withZ ? 4 : 3;
+        p.depth_stencil_state.enable_depth_test = zTest || zWrite;
+        p.depth_stencil_state.enable_depth_write = zWrite;
+        p.depth_stencil_state.compare_op = zTest ? SDL_GPU_COMPAREOP_LESS_OR_EQUAL : SDL_GPU_COMPAREOP_ALWAYS;
         p.target_info.color_target_descriptions = &target;
         return SDL_CreateGPUGraphicsPipeline(device, &p);
     };
@@ -823,6 +1012,10 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
     // lifts the frame by 10, not 5.
     SDL_GPUGraphicsPipeline *pipeline2DAdd = make2D(ctdAdd);
     SDL_GPUGraphicsPipeline *pipeline2DOpaque = make2D(ctd);
+    // The game window's overlays (Embed::overlay) come with their colour premultiplied by alpha.
+    SDL_GPUColorTargetDescription ctdPremul = ctdBlend;
+    ctdPremul.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    SDL_GPUGraphicsPipeline *pipeline2DPremul = make2D(ctdPremul, false);
     // The GS subtracts with FIX 0x80 whatever the source alpha, so the 2D colour goes in whole.
     SDL_GPUColorTargetDescription ctdSub2D = ctd;
     ctdSub2D.blend_state.enable_blend = true;
@@ -833,7 +1026,19 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
     ctdSub2D.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
     ctdSub2D.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
     SDL_GPUGraphicsPipeline *pipeline2DSub = make2D(ctdSub2D);
-    if (!vshader2 || !fshader2 || !pipeline2DBlend || !pipeline2DAdd || !pipeline2DOpaque)
+    // The 2D layer with its own depth buffer (docs/NATIVE_PORT.md, "WIN3 and the HUD bars"): by
+    // mode (0 opaque, 1 alpha, 2 additive, 3 subtractive, 4 depth only), z test, z write.
+    SDL_GPUColorTargetDescription ctdDepthOnly = ctd;
+    ctdDepthOnly.blend_state.enable_color_write_mask = true;
+    ctdDepthOnly.blend_state.color_write_mask = 0;
+    const SDL_GPUColorTargetDescription *modeTargets[5] = {&ctd, &ctdBlend, &ctdAdd, &ctdSub2D, &ctdDepthOnly};
+    SDL_GPUGraphicsPipeline *pipeline2DZ[5][2][2] = {};
+    for (int m = 0; m < 5; ++m)
+        for (int t = 0; t < 2; ++t)
+            for (int zw = 0; zw < 2; ++zw)
+                if (!(pipeline2DZ[m][t][zw] = make2D(*modeTargets[m], true, t != 0, zw != 0)))
+                    fail(std::string("2D depth pipeline: ") + SDL_GetError());
+    if (!vshader2 || !fshader2 || !pipeline2DBlend || !pipeline2DAdd || !pipeline2DOpaque || !pipeline2DPremul)
         fail(std::string("2D pipeline: ") + SDL_GetError());
 
     SDL_GPUSamplerCreateInfo sci{};
@@ -846,6 +1051,97 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
     // edge into its near one, a faint seam every 256 pixels.
     sci.address_mode_u = sci.address_mode_v = sci.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     SDL_GPUSampler *samplerClamp = SDL_CreateGPUSampler(device, &sci);
+
+    // ---- shadows: casters into 128x128 targets, the game's blur, receivers over the frame
+    const SDL_GPUTextureFormat shadowFormat = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    SDL_GPUGraphicsPipeline *pipelineCaster = nullptr, *pipelineShadowCopy = nullptr, *pipelineReceiver = nullptr;
+    {
+        shaderc_compiler_t c = shaderc_compiler_initialize();
+        const auto fsCaster = shaderBytes(c, kFragmentShaderCaster, shaderc_glsl_fragment_shader, "caster.frag");
+        const auto fsReceiver = shaderBytes(c, kFragmentShaderReceiver, shaderc_glsl_fragment_shader, "receiver.frag");
+        shaderc_compiler_release(c);
+        SDL_GPUShaderCreateInfo ci = fsi;
+        ci.code_size = fsCaster.size();
+        ci.code = fsCaster.data();
+        ci.num_samplers = 0;
+        SDL_GPUShader *casterShader = SDL_CreateGPUShader(device, &ci);
+        ci.code_size = fsReceiver.size();
+        ci.code = fsReceiver.data();
+        ci.num_samplers = 1;
+        SDL_GPUShader *receiverShader = SDL_CreateGPUShader(device, &ci);
+        if (!casterShader || !receiverShader)
+            fail(std::string("shadow shaders: ") + SDL_GetError());
+        // Casters: the GS blends the colour (SRCALPHA, INVSRCALPHA) and writes the source alpha.
+        SDL_GPUColorTargetDescription casterTarget{};
+        casterTarget.format = shadowFormat;
+        casterTarget.blend_state.enable_blend = true;
+        casterTarget.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+        casterTarget.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        casterTarget.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+        casterTarget.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        casterTarget.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
+        casterTarget.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+        SDL_GPUGraphicsPipelineCreateInfo p = pci;
+        p.fragment_shader = casterShader;
+        p.target_info.color_target_descriptions = &casterTarget;
+        p.target_info.has_depth_stencil_target = false;
+        p.depth_stencil_state.enable_depth_test = false;
+        p.depth_stencil_state.enable_depth_write = false;
+        pipelineCaster = SDL_CreateGPUGraphicsPipeline(device, &p);
+        // The blur: the target copied onto itself (the 2D shaders, opaque).
+        SDL_GPUColorTargetDescription copyTarget{};
+        copyTarget.format = shadowFormat;
+        SDL_GPUGraphicsPipelineCreateInfo pc = p;
+        pc.vertex_shader = vshader2;
+        pc.fragment_shader = fshader2;
+        pc.vertex_input_state.vertex_buffer_descriptions = &vbd2;
+        pc.vertex_input_state.vertex_attributes = attrs2;
+        pc.vertex_input_state.num_vertex_attributes = 3;
+        pc.target_info.color_target_descriptions = &copyTarget;
+        pipelineShadowCopy = SDL_CreateGPUGraphicsPipeline(device, &pc);
+        // Receivers: the frame times the source alpha, depth tested against the room they redraw.
+        SDL_GPUColorTargetDescription receiverTarget = ctd;
+        receiverTarget.blend_state.enable_blend = true;
+        receiverTarget.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
+        receiverTarget.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+        receiverTarget.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+        receiverTarget.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
+        receiverTarget.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        receiverTarget.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+        SDL_GPUGraphicsPipelineCreateInfo pr = pci;
+        pr.fragment_shader = receiverShader;
+        pr.target_info.color_target_descriptions = &receiverTarget;
+        pr.depth_stencil_state.enable_depth_write = false;
+        pr.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
+        pipelineReceiver = SDL_CreateGPUGraphicsPipeline(device, &pr);
+        if (!pipelineCaster || !pipelineShadowCopy || !pipelineReceiver)
+            fail(std::string("shadow pipelines: ") + SDL_GetError());
+    }
+    std::vector<SDL_GPUTexture *> shadowPool; // one per shadow pass of a frame, reused
+    SDL_GPUTexture *shadowScratch = nullptr;   // the blur's source
+    SDL_GPUBuffer *shadowQuad = nullptr;       // the blur's quad
+    auto shadowTexture = [&](size_t index) -> SDL_GPUTexture *
+    {
+        SDL_GPUTextureCreateInfo tci{};
+        tci.type = SDL_GPU_TEXTURETYPE_2D;
+        tci.format = shadowFormat;
+        tci.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        tci.width = tci.height = 128;
+        tci.layer_count_or_depth = 1;
+        tci.num_levels = 1;
+        if (!shadowScratch)
+            shadowScratch = SDL_CreateGPUTexture(device, &tci);
+        while (shadowPool.size() <= index)
+            shadowPool.push_back(SDL_CreateGPUTexture(device, &tci));
+        return shadowPool[index];
+    };
+    struct ShadowUniforms
+    {
+        float right[4], up[4], at[4], pos[4];
+        float params[4];
+        float eye[4];
+        float centre[4];
+    };
 
     // ---- upload: every geometry the capture links to, and every texture they use
     std::vector<Vertex> vertices;
@@ -875,6 +1171,7 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
     std::map<uint64_t, std::unique_ptr<cw::asset::Texture>> pictureTextures;
     std::map<uint64_t, SDL_GPUTexture *> pictureGpu;
     std::map<SDL_GPUTexture *, bool> textureHasAlpha; // at least 1% of the texels not opaque
+    std::map<SDL_GPUTexture *, bool> textureOpaque;   // every texel opaque (alpha 250 or more)
     // By name; with a size, the texture of that name and size (the HUD's 'K53' icon is not the
     // K53 rifle's 'K53' skin: two dictionaries use the name).
     auto textureFor = [&](const std::string &name, int width = 0, int height = 0) -> SDL_GPUTexture *
@@ -931,6 +1228,7 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
             for (size_t i = 0; i < n; ++i)
                 translucent += lt->second->rgba[4 * i + 3] < 250;
             textureHasAlpha[t] = n && translucent * 100 >= n;
+            textureOpaque[t] = n && translucent == 0;
         }
         gpuTextures[key] = t;
         return t;
@@ -989,6 +1287,11 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
     // Links captured geometries and 2D rasters not seen before; the follow mode calls it again
     // as the game writes new records.
     std::set<uint32_t> examined, unmatchedAddresses;
+    // Geometries with several disc copies that no atomic drew yet (matchAny's waiting). Live, only
+    // the newest two frames are held, and a geometry often arrives before anything draws it (a
+    // level's identical cells, PRBR): linked to the first copy, it drew in another cell and left a
+    // hole here, for good. They are matched when an atomic draws them.
+    std::set<uint32_t> waitingForAtomic;
     // A level file the game opened since: load it, and look again at the geometries and textures
     // that had nothing to match.
     auto loadNewFiles = [&]()
@@ -1010,11 +1313,28 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
     auto linkNew = [&]()
     {
         loadNewFiles();
+        std::vector<uint32_t> todo;
         for (const auto &[address, cg] : capture.geometries)
+            if (examined.insert(address).second)
+                todo.push_back(address);
+        for (auto it = waitingForAtomic.begin(); it != waitingForAtomic.end();)
+            if (atomicUsing(*it))
+            {
+                todo.push_back(*it);
+                it = waitingForAtomic.erase(it);
+            }
+            else
+                ++it;
+        for (const uint32_t address : todo)
         {
-            if (!examined.insert(address).second)
+            const cw::asset::CaptureGeometry &cg = capture.geometries.at(address);
+            bool waiting = false;
+            const cw::asset::Geometry *d = matchAny(cg, &waiting);
+            if (waiting)
+            {
+                waitingForAtomic.insert(address);
                 continue;
-            const cw::asset::Geometry *d = matchAny(cg);
+            }
             if (!d)
             {
                 ++unmatched;
@@ -1045,6 +1365,8 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
                     r.texture = grey;
                 if (m < d->lightmaps.size() && !d->lightmaps[m].empty() && !d->uvs2.empty())
                     r.lightmap = textureFor(d->lightmaps[m]);
+                if (m < d->additiveDuals.size() && !d->additiveDuals[m].empty())
+                    r.additiveDual = textureFor(d->additiveDuals[m]);
                 if (m < d->envMaps.size() && !d->envMaps[m].empty())
                 {
                     r.envMap = textureFor(d->envMaps[m]);
@@ -1280,6 +1602,10 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
         return SDL_CreateGPUTexture(device, &tci);
     };
     SDL_GPUTexture *depth = makeTarget(SDL_GPU_TEXTUREFORMAT_D32_FLOAT, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET);
+    // The 2D layer's own depth: the HUD cuts its bars with it (an invisible mask written nearer,
+    // then the full bar tested against it). Kept apart from the 3D depth, whose values do not
+    // follow the GS's z.
+    SDL_GPUTexture *depth2D = makeTarget(SDL_GPU_TEXTUREFORMAT_D32_FLOAT, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET);
     SDL_GPUTexture *offscreen =
         o.offscreen.empty() ? nullptr : makeTarget(colourFormat, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET);
     // The viewer draws into its own scene texture and keeps the last result as history: the
@@ -1342,6 +1668,42 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
             const cw::asset::Geometry &g = *l->second;
             const size_t nodes = h->matrices.size() / 16;
             std::vector<float> skinned(3u * g.numVertices, 0.f), skinnedN(3u * g.numVertices, 0.f);
+            // RpDMorph (capture records 22 and 23): faces move their lips by delta targets, added
+            // to the disc vertices before skinning, as the game's render callback 0x003f7228 adds
+            // them to the geometry's own. CWREPLAY_NO_MORPH draws the faces at rest.
+            const float *basePositions = g.positions.data();
+            const float *baseNormals = g.normals.empty() ? nullptr : g.normals.data();
+            std::vector<float> morphed, morphedN;
+            static const bool noMorph = std::getenv("CWREPLAY_NO_MORPH") != nullptr;
+            if (const auto m = capture.morphs.find(a.geometry & 0x01FFFFFFu);
+                !noMorph && m != capture.morphs.end() && !a.morphWeights.empty() &&
+                m->second.numVertices == g.numVertices && m->second.targets.size() == a.morphWeights.size())
+            {
+                morphed = g.positions;
+                morphedN = g.normals;
+                for (size_t t = 0; t < m->second.targets.size(); ++t)
+                {
+                    const float w = a.morphWeights[t];
+                    const auto &target = m->second.targets[t];
+                    if (w == 0.f)
+                        continue;
+                    for (size_t i = 0; i < target.vertices.size(); ++i)
+                    {
+                        const uint32_t v = target.vertices[i];
+                        if (v >= g.numVertices)
+                            continue;
+                        if (!target.positions.empty())
+                            for (int c = 0; c < 3; ++c)
+                                morphed[3u * v + c] += w * target.positions[3 * i + c];
+                        if (!target.normals.empty() && !morphedN.empty())
+                            for (int c = 0; c < 3; ++c)
+                                morphedN[3u * v + c] += w * target.normals[3 * i + c];
+                    }
+                }
+                basePositions = morphed.data();
+                if (!morphedN.empty())
+                    baseNormals = morphedN.data();
+            }
             auto rwRotate = [](const float *m, const float *p, float *out)
             {
                 out[0] = p[0] * m[0] + p[1] * m[4] + p[2] * m[8];
@@ -1356,14 +1718,14 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
                     if (w <= 0.f || bone >= g.numBones || bone >= nodes)
                         continue;
                     float inBone[3], out[3];
-                    rwApply(&g.inverseBind[16u * bone], &g.positions[3u * v], inBone);
+                    rwApply(&g.inverseBind[16u * bone], basePositions + 3u * v, inBone);
                     rwApply(&h->matrices[16u * bone], inBone, out);
                     for (int c = 0; c < 3; ++c)
                         skinned[3u * v + c] += w * out[c];
-                    if (!g.normals.empty())
+                    if (baseNormals)
                     {
                         float nb[3], no[3];
-                        rwRotate(&g.inverseBind[16u * bone], &g.normals[3u * v], nb);
+                        rwRotate(&g.inverseBind[16u * bone], baseNormals + 3u * v, nb);
                         rwRotate(&h->matrices[16u * bone], nb, no);
                         for (int c = 0; c < 3; ++c)
                             skinnedN[3u * v + c] += w * no[c];
@@ -1530,6 +1892,7 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
         SDL_GPUTexture *texture;
         bool additive;
         uint32_t cameraIndex;
+        bool subtract = false; // the frame minus the particle (see prepareParticles)
     };
     auto prepareParticles = [&](SDL_GPUCommandBuffer *cmd, const cw::asset::CaptureFrame &f, const cw::asset::CaptureCamera *cam)
     {
@@ -1557,6 +1920,16 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
                         }
             // rwBLENDONE (2) or rwBLENDSRCALPHA (5) to rwBLENDONE: additive; else alpha over.
             pd.additive = t.dstBlend == 2;
+            // SmokeCloudA (WIN3's fire) is the one alpha-blended PTank whose texture has no alpha
+            // (a grey cloud on black, at colour 0 to 37 and alpha 255): drawn so it was a black
+            // square over the fire, which the game does not show. Drawn as the frame minus it, the
+            // way the game's decals subtract, it matched the game's pictures best (frame 5880:
+            // 15.2 against 17.4 left out, 19.1 alpha-blended, 21.5 additive). What makes the game
+            // draw it so was not found (docs/NATIVE_PORT.md, "WIN3's fire and blood").
+            static const bool noSmokeSubtract = std::getenv("CWREPLAY_NO_SMOKE_SUBTRACT") != nullptr;
+            if (!pd.additive && t.srcBlend == 5 && t.dstBlend == 6 && !noSmokeSubtract && pd.texture != white &&
+                textureOpaque.count(pd.texture) && textureOpaque[pd.texture])
+                pd.subtract = true;
             const float *R = ac->ltm + 0, *U = ac->ltm + 4;
             for (uint32_t i = 0; i < t.active; ++i)
             {
@@ -1745,6 +2118,7 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
         SDL_GPUTexture *texture;
         int mode; // 0 opaque, 1 alpha, 2 additive, 3 subtractive
         uint32_t cameraIndex;
+        bool clamp = false; // Im3DHandler's draws: it sets rwTEXTUREADDRESSCLAMP (render state 2)
     };
     auto prepareIm3D = [&](SDL_GPUCommandBuffer *cmd, const cw::asset::CaptureFrame &f, const cw::asset::CaptureCamera *cam)
     {
@@ -1788,6 +2162,12 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
                 dr.mode = 3;
             else if (d3.handlerBlend >= 0 && d3.handlerBlend <= 2)
                 dr.mode = d3.handlerBlend == 0 ? 0 : d3.handlerBlend == 1 ? 1 : 2;
+            // Im3DHandler sets render state 2 (texture address) to 3 (clamp) before its draws, so
+            // a decal's UVs past its texture take the edge, not another copy: WIN3's blood pools
+            // cover the floor triangles under them, and wrapped they tiled the whole floor red.
+            // The capture does not record state 2; the handler's draws are those with its blend.
+            static const bool noDecalClamp = std::getenv("CWREPLAY_NO_DECAL_CLAMP") != nullptr;
+            dr.clamp = d3.handlerBlend >= 0 && !noDecalClamp;
             for (uint32_t k : tri)
             {
                 if (k >= n)
@@ -1860,6 +2240,8 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
         bool feedback; // samples the previous displayed frame
         uint32_t cameraIndex;
         bool clamp = false; // a picture tile (RwRasterRenderScaled): no wrap at its edges
+        bool background = false; // a movie frame (record 21): drawn before everything else
+        bool zTest = false, zWrite = false; // render states 6 and 8 (the 2D depth buffer)
     };
     // A raster of type camera (rwRASTERTYPECAMERA, 2) in a 2D draw is a frame buffer: in PRBR a
     // 1024x512 view of the other half of the double buffer, drawn over the whole screen at
@@ -1869,6 +2251,153 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
         const auto it = capture.rasters.find(raster);
         return it != capture.rasters.end() && it->second.size() > 0x20 && (it->second[0x20] & 7) == 2;
     };
+    // The movie frame's texture (record 21), uploaded when a frame brings new pixels.
+    SDL_GPUTexture *movieTexture = nullptr;
+    SDL_GPUTransferBuffer *movieTransfer = nullptr;
+    uint32_t movieWidth = 0, movieHeight = 0;
+    const void *movieUploaded = nullptr;
+    auto uploadMovie = [&](SDL_GPUCommandBuffer *cmd, const cw::asset::CaptureFrame &f)
+    {
+        if (!f.movie.rgba || f.movie.rgba.get() == movieUploaded)
+            return;
+        const uint32_t w = f.movie.width, h = f.movie.height;
+        if (f.movie.rgba->size() < 4ull * w * h)
+            return;
+        if (!movieTexture || w != movieWidth || h != movieHeight)
+        {
+            if (movieTexture)
+                SDL_ReleaseGPUTexture(device, movieTexture);
+            if (movieTransfer)
+                SDL_ReleaseGPUTransferBuffer(device, movieTransfer);
+            SDL_GPUTextureCreateInfo tci{};
+            tci.type = SDL_GPU_TEXTURETYPE_2D;
+            tci.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+            tci.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+            tci.width = w;
+            tci.height = h;
+            tci.layer_count_or_depth = 1;
+            tci.num_levels = 1;
+            movieTexture = SDL_CreateGPUTexture(device, &tci);
+            SDL_GPUTransferBufferCreateInfo tbi{};
+            tbi.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+            tbi.size = 4u * w * h;
+            movieTransfer = SDL_CreateGPUTransferBuffer(device, &tbi);
+            movieWidth = w;
+            movieHeight = h;
+        }
+        if (!movieTexture || !movieTransfer)
+            return;
+        void *map = SDL_MapGPUTransferBuffer(device, movieTransfer, true);
+        if (!map)
+            return;
+        std::memcpy(map, f.movie.rgba->data(), 4ull * w * h);
+        SDL_UnmapGPUTransferBuffer(device, movieTransfer);
+        SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
+        SDL_GPUTextureTransferInfo src{movieTransfer, 0, w, h};
+        SDL_GPUTextureRegion dst{};
+        dst.texture = movieTexture;
+        dst.w = w;
+        dst.h = h;
+        dst.d = 1;
+        SDL_UploadToGPUTexture(copy, &src, &dst, false);
+        SDL_EndGPUCopyPass(copy);
+        movieUploaded = f.movie.rgba.get();
+    };
+    // In the game window: the game's overlays (the F1 menu, the F10 overlay, the FPS counter) as
+    // one picture of the window's size, drawn over everything once the frame is in the target.
+    SDL_GPUTexture *overlayTexture = nullptr;
+    SDL_GPUTransferBuffer *overlayTransfer = nullptr;
+    SDL_GPUBuffer *overlayQuad = nullptr;
+    uint32_t overlayTextureWidth = 0, overlayTextureHeight = 0;
+    int overlayWidth = 0, overlayHeight = 0;
+    std::vector<uint8_t> overlayRgba;
+    bool overlayDirty = false;
+    auto drawOverlay = [&](SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *target)
+    {
+        if (overlayRgba.empty() || overlayWidth <= 0 || overlayHeight <= 0 ||
+            overlayRgba.size() < 4ull * overlayWidth * overlayHeight)
+            return;
+        if (!overlayQuad)
+        {
+            const float quad[6][8] = {{-1, 1, 0, 0, 1, 1, 1, 1}, {1, 1, 1, 0, 1, 1, 1, 1}, {-1, -1, 0, 1, 1, 1, 1, 1},
+                                      {1, 1, 1, 0, 1, 1, 1, 1}, {1, -1, 1, 1, 1, 1, 1, 1}, {-1, -1, 0, 1, 1, 1, 1, 1}};
+            SDL_GPUBufferCreateInfo bci{};
+            bci.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+            bci.size = sizeof quad;
+            overlayQuad = SDL_CreateGPUBuffer(device, &bci);
+            SDL_GPUTransferBufferCreateInfo tbi{};
+            tbi.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+            tbi.size = sizeof quad;
+            SDL_GPUTransferBuffer *t = SDL_CreateGPUTransferBuffer(device, &tbi);
+            if (!overlayQuad || !t)
+                return;
+            std::memcpy(SDL_MapGPUTransferBuffer(device, t, false), quad, sizeof quad);
+            SDL_UnmapGPUTransferBuffer(device, t);
+            SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
+            SDL_GPUTransferBufferLocation from{t, 0};
+            SDL_GPUBufferRegion to{overlayQuad, 0, sizeof quad};
+            SDL_UploadToGPUBuffer(copy, &from, &to, false);
+            SDL_EndGPUCopyPass(copy);
+            SDL_ReleaseGPUTransferBuffer(device, t);
+        }
+        const uint32_t w = static_cast<uint32_t>(overlayWidth), h = static_cast<uint32_t>(overlayHeight);
+        if (overlayDirty)
+        {
+            if (!overlayTexture || w != overlayTextureWidth || h != overlayTextureHeight)
+            {
+                if (overlayTexture)
+                    SDL_ReleaseGPUTexture(device, overlayTexture);
+                if (overlayTransfer)
+                    SDL_ReleaseGPUTransferBuffer(device, overlayTransfer);
+                SDL_GPUTextureCreateInfo tci{};
+                tci.type = SDL_GPU_TEXTURETYPE_2D;
+                tci.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+                tci.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+                tci.width = w;
+                tci.height = h;
+                tci.layer_count_or_depth = 1;
+                tci.num_levels = 1;
+                overlayTexture = SDL_CreateGPUTexture(device, &tci);
+                SDL_GPUTransferBufferCreateInfo tbi{};
+                tbi.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+                tbi.size = 4u * w * h;
+                overlayTransfer = SDL_CreateGPUTransferBuffer(device, &tbi);
+                overlayTextureWidth = w;
+                overlayTextureHeight = h;
+            }
+            if (!overlayTexture || !overlayTransfer)
+                return;
+            void *map = SDL_MapGPUTransferBuffer(device, overlayTransfer, true);
+            if (!map)
+                return;
+            std::memcpy(map, overlayRgba.data(), 4ull * w * h);
+            SDL_UnmapGPUTransferBuffer(device, overlayTransfer);
+            SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
+            SDL_GPUTextureTransferInfo src{overlayTransfer, 0, w, h};
+            SDL_GPUTextureRegion dst{};
+            dst.texture = overlayTexture;
+            dst.w = w;
+            dst.h = h;
+            dst.d = 1;
+            SDL_UploadToGPUTexture(copy, &src, &dst, false);
+            SDL_EndGPUCopyPass(copy);
+            overlayDirty = false;
+        }
+        if (!overlayTexture)
+            return;
+        SDL_GPUColorTargetInfo ct{};
+        ct.texture = target;
+        ct.load_op = SDL_GPU_LOADOP_LOAD;
+        ct.store_op = SDL_GPU_STOREOP_STORE;
+        SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &ct, 1, nullptr);
+        SDL_BindGPUGraphicsPipeline(pass, pipeline2DPremul);
+        SDL_GPUBufferBinding vb{overlayQuad, 0};
+        SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
+        SDL_GPUTextureSamplerBinding tsb{overlayTexture, samplerClamp};
+        SDL_BindGPUFragmentSamplers(pass, 0, &tsb, 1);
+        SDL_DrawGPUPrimitives(pass, 6, 1, 0, 0);
+        SDL_EndGPURenderPass(pass);
+    };
     auto prepare2D = [&](SDL_GPUCommandBuffer *cmd, const cw::asset::CaptureFrame &f, float w, float h)
     {
         std::vector<Draw2D> draws;
@@ -1877,6 +2406,21 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
         if (no2D)
             return draws;
         const cw::asset::CaptureCamera *main = mainCamera(f);
+        // A Bink movie frame (record 21): the movie player writes it into the frame buffer, under
+        // anything the frame draws (the front end's menus over the world map).
+        if (f.movie.rgba && movieTexture && f.movie.width > 0 && f.movie.height > 0)
+        {
+            Draw2D dr{static_cast<uint32_t>(out.size() / kFloats2D), 6, movieTexture, 0, false, 0, true, true};
+            const float x0 = static_cast<float>(f.movie.x) / w * 2.f - 1.f;
+            const float x1 = static_cast<float>(f.movie.x + static_cast<int32_t>(f.movie.width)) / w * 2.f - 1.f;
+            const float y0 = 1.f - static_cast<float>(f.movie.y) / h * 2.f;
+            const float y1 = 1.f - static_cast<float>(f.movie.y + static_cast<int32_t>(f.movie.height)) / h * 2.f;
+            const float quad[6][4] = {{x0, y0, 0, 0}, {x1, y0, 1, 0}, {x0, y1, 0, 1},
+                                      {x1, y0, 1, 0}, {x1, y1, 1, 1}, {x0, y1, 0, 1}};
+            for (const auto &q : quad)
+                out.insert(out.end(), {q[0], q[1], q[2], q[3], 1.f, 1.f, 1.f, 1.f, 1.f});
+            draws.push_back(dr);
+        }
         // Loading and briefing pictures first (the text is drawn over them): each tile's whole
         // raster stretched over its rectangle, as RwRasterRenderScaled does, opaque.
         for (const auto &rd : f.rasterDraws)
@@ -1884,7 +2428,7 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
             const auto t = pictureGpu.find(static_cast<uint64_t>(rd.raster) << 32 | rd.serial);
             if (t == pictureGpu.end() || !t->second || rd.w <= 0 || rd.h <= 0)
                 continue;
-            Draw2D dr{static_cast<uint32_t>(out.size() / 8), 0, t->second, 0, false, rd.cameraIndex, true};
+            Draw2D dr{static_cast<uint32_t>(out.size() / kFloats2D), 0, t->second, 0, false, rd.cameraIndex, true};
             // Moved by a quarter of a game pixel, not the 3D's half: on CARE's briefing frames
             // against the game's (2x) frames, 2.83 with half a pixel, 2.57 with none, 2.21 to
             // 2.24 with an eighth to a quarter, 3.4 moved the other way.
@@ -1896,7 +2440,7 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
             const float quad[6][4] = {{x0, y0, 0, 0}, {x1, y0, 1, 0}, {x0, y1, 0, 1},
                                       {x1, y0, 1, 0}, {x1, y1, 1, 1}, {x0, y1, 0, 1}};
             for (const auto &q : quad)
-                out.insert(out.end(), {q[0], q[1], q[2], q[3], 1.f, 1.f, 1.f, 1.f});
+                out.insert(out.end(), {q[0], q[1], q[2], q[3], 1.f, 1.f, 1.f, 1.f, 1.f});
             dr.count = 6;
             draws.push_back(dr);
         }
@@ -1927,7 +2471,9 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
                         tri.push_back(k);
             // rwBLENDZERO to rwBLENDONE leaves the frame's colour as it was (BIO2's sniper scope draws
             // a black disc so, for its depth only); drawing it alpha-blended made the scope black.
-            if (tri.empty() || (d2.states[2] == 1 && d2.states[3] == 2))
+            // It is kept for the 2D depth buffer (mode 4) and drawn only when that is in use.
+            const bool depthOnly = d2.states[2] == 1 && d2.states[3] == 2;
+            if (tri.empty())
                 continue;
             // A camera texture (raster type 5) the game rendered into and the viewer did not: the
             // in-game menus' background is the 128x128 shadow target, drawn stretched and tinted.
@@ -1936,7 +2482,7 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
                 d2.raster && it != capture.rasters.end() && it->second.size() > 0x20 &&
                 (it->second[0x20] & 7) == 5)
                 continue;
-            Draw2D dr{static_cast<uint32_t>(out.size() / 8), 0, rasterTextures.count(d2.raster) ? rasterTextures[d2.raster] : grey, 0,
+            Draw2D dr{static_cast<uint32_t>(out.size() / kFloats2D), 0, rasterTextures.count(d2.raster) ? rasterTextures[d2.raster] : grey, 0,
                       isCameraRaster(d2.raster), d2.cameraIndex};
             if (dr.feedback && !historyValid)
                 continue;
@@ -1962,13 +2508,18 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
             dr.mode = (src == 2 && dst == 2) ? 2 : (src == 2 && dst == 1) ? 0 : 1;
             if (d2.filterBlend == 3)
                 dr.mode = 3; // CameraFilter's subtraction (GS ALPHA 0xA1): the frame minus the filter
+            if (depthOnly)
+                dr.mode = 4;
+            dr.zTest = d2.states[0] != 0;
+            dr.zWrite = d2.states[1] != 0;
             for (uint32_t k : tri)
             {
                 if (k >= n)
                     continue;
                 const float *v = &d2.vertices[16u * k];
                 out.insert(out.end(), {(v[0] + pixelCentre) / w * 2.f - 1.f, 1.f - (v[1] + pixelCentre) / h * 2.f, v[4] * uScale, v[5] * vScale,
-                                       v[8] / 255.f, v[9] / 255.f, v[10] / 255.f, v[11] / 255.f});
+                                       v[8] / 255.f, v[9] / 255.f, v[10] / 255.f, v[11] / 255.f,
+                                       std::clamp(1.f - v[2] / 65535.f, 0.f, 1.f)});
                 ++dr.count;
             }
             draws.push_back(dr);
@@ -2003,9 +2554,165 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
         return draws;
     };
 
+    // A frame's shadow passes, drawn before its main pass: the casters of each shadow camera
+    // update (128x128, not the main camera) into a texture of their own, cleared white at full
+    // alpha as the game clears its target, then the game's blur where it makes one. The game
+    // reuses one target, each pass followed by its receivers; a texture per pass gives the same.
+    // Returns (camera update, texture) in camera order. CWREPLAY_NO_SHADOWS leaves them out.
+    struct ShadowPass
+    {
+        uint32_t first;        // the camera update
+        SDL_GPUTexture *second; // its texture
+        float centre[3];       // the first caster's bounding sphere centre
+    };
+    auto renderShadows = [&](SDL_GPUCommandBuffer *cmd, const cw::asset::CaptureFrame &f,
+                             const std::map<uint32_t, SkinDraw> &skins) -> std::vector<ShadowPass>
+    {
+        std::vector<ShadowPass> out;
+        static const bool noShadows = std::getenv("CWREPLAY_NO_SHADOWS") != nullptr;
+        static const bool noBlur = std::getenv("CWREPLAY_NO_SHADOW_BLUR") != nullptr;
+        const cw::asset::CaptureCamera *main = mainCamera(f);
+        if (noShadows || !main || !vertexBuffer)
+            return out;
+        auto small = [&](size_t i) { return f.cameras[i].width == 128 && f.cameras[i].height == 128; };
+        auto isShadow = [&](size_t i) { return small(i) && f.cameras[i].camera != main->camera; };
+        for (uint32_t i = 0; i < f.cameras.size(); ++i)
+        {
+            if (!isShadow(i))
+                continue;
+            uint32_t next = i + 1;
+            while (next < f.cameras.size() && !isShadow(next))
+                ++next;
+            // The blur: four 32-pixel strips from the main camera into the target, the target as
+            // their texture at 1:1 (CAR2, PRBR, BIO1, CARE; not CAR3 or FHQ).
+            size_t strips = 0;
+            for (const auto &d2 : f.im2d)
+                if (d2.cameraIndex > i && d2.cameraIndex < next && small(d2.cameraIndex) && d2.raster != 0)
+                    ++strips;
+            SDL_GPUTexture *texture = shadowTexture(out.size());
+            const cw::asset::CaptureCamera &sc = f.cameras[i];
+            SDL_GPUColorTargetInfo ct{};
+            ct.texture = texture;
+            ct.clear_color = {1, 1, 1, 1};
+            ct.load_op = SDL_GPU_LOADOP_CLEAR;
+            ct.store_op = SDL_GPU_STOREOP_STORE;
+            SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &ct, 1, nullptr);
+            SDL_BindGPUGraphicsPipeline(pass, pipelineCaster);
+            SDL_GPUBufferBinding vb{vertexBuffer, 0};
+            SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
+            DrawUniforms u{};
+            std::memcpy(u.right, sc.ltm + 0, 12);
+            std::memcpy(u.up, sc.ltm + 4, 12);
+            std::memcpy(u.at, sc.ltm + 8, 12);
+            std::memcpy(u.pos, sc.ltm + 12, 12);
+            u.params[0] = sc.window[0];
+            u.params[1] = sc.window[1];
+            u.params[3] = 20000.f;
+            u.extra[0] = static_cast<float>(sc.projection);
+            u.extra[1] = u.extra[2] = halfPixel(128);
+            for (const auto &a : f.atomics)
+            {
+                if (a.cameraIndex != i)
+                    continue;
+                const auto l = linked.find(a.geometry);
+                if (l == linked.end())
+                    continue;
+                std::memcpy(u.model, a.ltm, sizeof u.model);
+                u.model[3] = u.model[7] = u.model[11] = 0.f;
+                u.model[15] = 1.f;
+                const GpuGeometry &gg = gpuGeometry[l->second];
+                const auto skin = skins.find(a.atomic);
+                const bool skinnedDraw = skin != skins.end() && skinBuffer;
+                if (skinnedDraw)
+                {
+                    if (!skin->second.local)
+                    {
+                        std::memset(u.model, 0, sizeof u.model);
+                        u.model[0] = u.model[5] = u.model[10] = u.model[15] = 1.f;
+                    }
+                    SDL_GPUBufferBinding sbb{skinBuffer, 0};
+                    SDL_BindGPUVertexBuffers(pass, 0, &sbb, 1);
+                }
+                SDL_PushGPUVertexUniformData(cmd, 0, &u, sizeof u);
+                for (const auto &r : gg.ranges)
+                {
+                    FragmentUniforms mu{};
+                    std::memcpy(mu.colour, r.colour, sizeof mu.colour);
+                    if (r.material < a.materialColours.size())
+                        for (int c = 0; c < 4; ++c)
+                            mu.colour[c] = static_cast<float>((a.materialColours[r.material] >> (8 * c)) & 0xFF) / 255.f;
+                    SDL_PushGPUFragmentUniformData(cmd, 0, &mu, sizeof mu);
+                    SDL_PushGPUVertexUniformData(cmd, 1, &mu, sizeof mu);
+                    const uint32_t first = skinnedDraw ? skin->second.base + (r.first - gg.first) : r.first;
+                    SDL_DrawGPUPrimitives(pass, r.count, 1, first, 0);
+                }
+                if (skinnedDraw)
+                    SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
+            }
+            SDL_EndGPURenderPass(pass);
+            // The GS samples a pixel at its whole coordinate: the strips' 1:1 copy reads each
+            // pixel between four texels with bilinear filtering, a 2x2 box blur. Each set of
+            // four strips is one copy: through a scratch texture, sampled half a texel up and left.
+            if (strips > 0 && !noBlur)
+            {
+                if (!shadowQuad)
+                {
+                    const float h = 0.5f / 128.f;
+                    const float quad[6][8] = {{-1, 1, -h, -h, 1, 1, 1, 1},    {1, 1, 1 - h, -h, 1, 1, 1, 1},
+                                              {-1, -1, -h, 1 - h, 1, 1, 1, 1}, {1, 1, 1 - h, -h, 1, 1, 1, 1},
+                                              {1, -1, 1 - h, 1 - h, 1, 1, 1, 1}, {-1, -1, -h, 1 - h, 1, 1, 1, 1}};
+                    SDL_GPUBufferCreateInfo bi{};
+                    bi.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+                    bi.size = sizeof quad;
+                    shadowQuad = SDL_CreateGPUBuffer(device, &bi);
+                    SDL_GPUTransferBufferCreateInfo ti{};
+                    ti.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+                    ti.size = sizeof quad;
+                    SDL_GPUTransferBuffer *t = SDL_CreateGPUTransferBuffer(device, &ti);
+                    std::memcpy(SDL_MapGPUTransferBuffer(device, t, false), quad, sizeof quad);
+                    SDL_UnmapGPUTransferBuffer(device, t);
+                    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
+                    SDL_GPUTransferBufferLocation s{t, 0};
+                    SDL_GPUBufferRegion r{shadowQuad, 0, sizeof quad};
+                    SDL_UploadToGPUBuffer(copy, &s, &r, false);
+                    SDL_EndGPUCopyPass(copy);
+                    SDL_ReleaseGPUTransferBuffer(device, t);
+                }
+                for (size_t copyIndex = 0; copyIndex < (strips + 3) / 4; ++copyIndex)
+                {
+                    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
+                    SDL_GPUTextureLocation from{texture, 0, 0, 0, 0, 0}, to{shadowScratch, 0, 0, 0, 0, 0};
+                    SDL_CopyGPUTextureToTexture(copy, &from, &to, 128, 128, 1, false);
+                    SDL_EndGPUCopyPass(copy);
+                    SDL_GPUColorTargetInfo bt = ct;
+                    bt.load_op = SDL_GPU_LOADOP_DONT_CARE;
+                    SDL_GPURenderPass *blur = SDL_BeginGPURenderPass(cmd, &bt, 1, nullptr);
+                    SDL_BindGPUGraphicsPipeline(blur, pipelineShadowCopy);
+                    SDL_GPUBufferBinding qb{shadowQuad, 0};
+                    SDL_BindGPUVertexBuffers(blur, 0, &qb, 1);
+                    SDL_GPUTextureSamplerBinding tb{shadowScratch, samplerClamp};
+                    SDL_BindGPUFragmentSamplers(blur, 0, &tb, 1);
+                    SDL_DrawGPUPrimitives(blur, 6, 1, 0, 0);
+                    SDL_EndGPURenderPass(blur);
+                }
+            }
+            ShadowPass sp{i, texture, {}};
+            for (const auto &a : f.atomics)
+                if (a.cameraIndex == i)
+                {
+                    std::memcpy(sp.centre, a.sphere, sizeof sp.centre);
+                    break;
+                }
+            out.push_back(sp);
+        }
+        return out;
+    };
+    constexpr uint32_t kReceiverPipeline = 0x00b1897c; // custom B: the room again, with a shadow
+
     auto drawFrame = [&](SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *target, const cw::asset::CaptureFrame &f,
                          bool keepHistory = true, Uint32 targetWidth = 0, Uint32 targetHeight = 0) -> size_t
     {
+        uploadMovie(cmd, f);
         const std::map<uint32_t, SkinDraw> skins = prepareSkins(cmd, f);
         const std::vector<ParticleDraw> particles = prepareParticles(cmd, f, mainCamera(f));
         const std::vector<Im3DDraw> im3dDraws = prepareIm3D(cmd, f, mainCamera(f));
@@ -2013,6 +2720,16 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
         const std::vector<Draw2D> draws2D =
             prepare2D(cmd, f, cam2D && cam2D->width > 0 ? static_cast<float>(cam2D->width) : 640.f,
                       cam2D && cam2D->height > 0 ? static_cast<float>(cam2D->height) : 448.f);
+        const std::vector<ShadowPass> shadows = renderShadows(cmd, f, skins);
+        // The shadow pass a receiver drawn in camera update `index` uses: the last one before it.
+        auto shadowBefore = [&](uint32_t index) -> const ShadowPass *
+        {
+            const ShadowPass *found = nullptr;
+            for (const auto &s : shadows)
+                if (s.first < index)
+                    found = &s;
+            return found;
+        };
         SDL_GPUColorTargetInfo colour{};
         colour.texture = scene;
         colour.clear_color = {20 / 255.f, 20 / 255.f, 30 / 255.f, 1};
@@ -2025,6 +2742,26 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
         ds.store_op = SDL_GPU_STOREOP_DONT_CARE;
         ds.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
         ds.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+        // The 2D depth buffer is used when a 2D draw tests depth after another wrote it (the HUD
+        // in every level); the 2D layer of each camera pass then gets a render pass of its own on
+        // it, and the 3D depth is kept across. CWREPLAY_NO_2D_DEPTH=1 draws 2D without depth.
+        static const bool no2DDepth = std::getenv("CWREPLAY_NO_2D_DEPTH") != nullptr;
+        bool use2DDepth = false;
+        {
+            bool written = false;
+            for (const Draw2D &dr : draws2D)
+            {
+                if (dr.background)
+                    continue;
+                if (written && dr.zTest)
+                    use2DDepth = true;
+                written = written || dr.zWrite;
+            }
+            use2DDepth = use2DDepth && !no2DDepth;
+        }
+        if (use2DDepth)
+            ds.store_op = SDL_GPU_STOREOP_STORE;
+        bool depth2DCleared = false;
         SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &colour, 1, &ds);
         size_t drawn = 0;
         const auto *cam = mainCamera(f);
@@ -2039,9 +2776,22 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
         for (const auto &dr : im3dDraws)
             passOrder.insert(dr.cameraIndex);
         for (const auto &dr : draws2D)
-            passOrder.insert(dr.cameraIndex);
+            if (!dr.background)
+                passOrder.insert(dr.cameraIndex);
         std::vector<uint32_t> seenByPass[2]; // an atomic is drawn once in the view
         int lastPass = -1;
+        // The movie frame under everything.
+        if (buffer2D)
+            for (const Draw2D &dr : draws2D)
+                if (dr.background)
+                {
+                    SDL_GPUBufferBinding b2{buffer2D, 0};
+                    SDL_BindGPUVertexBuffers(pass, 0, &b2, 1);
+                    SDL_BindGPUGraphicsPipeline(pass, pipeline2DOpaque);
+                    SDL_GPUTextureSamplerBinding tsb{dr.texture, samplerClamp};
+                    SDL_BindGPUFragmentSamplers(pass, 0, &tsb, 1);
+                    SDL_DrawGPUPrimitives(pass, dr.count, 1, dr.first, 0);
+                }
         for (const uint32_t cameraPass : passOrder)
         {
             // The game clears the depth buffer (RwCameraClear, record 16) before its HUD weapon and
@@ -2057,6 +2807,9 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
                 keep.load_op = SDL_GPU_LOADOP_LOAD;
                 pass = SDL_BeginGPURenderPass(cmd, &keep, 1, &ds);
             }
+            // The GS has one depth buffer: a clear empties the 2D one too.
+            if (clearDepth)
+                depth2DCleared = false;
             lastPass = static_cast<int>(cameraPass);
             if (cam)
             {
@@ -2092,6 +2845,56 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
                         // and an atomic drawn there first (Kim's shadow pass) still counts in the view.
                         const cw::asset::CaptureCamera *ac =
                             a.cameraIndex < f.cameras.size() ? &f.cameras[a.cameraIndex] : cam;
+                        // A shadow receiver: the room drawn again (an atomic drawn once otherwise),
+                        // the frame times the shadow target's alpha, after the opaque draws.
+                        if (a.pipeline == kReceiverPipeline && ac->width == cam->width && ac->height == cam->height)
+                            if (const ShadowPass *sh = shadowBefore(a.cameraIndex))
+                            {
+                                if (blendPass == 1)
+                                {
+                                    const cw::asset::CaptureCamera &sc = f.cameras[sh->first];
+                                    DrawUniforms ru{};
+                                    std::memcpy(ru.right, ac->ltm + 0, 12);
+                                    std::memcpy(ru.up, ac->ltm + 4, 12);
+                                    std::memcpy(ru.at, ac->ltm + 8, 12);
+                                    std::memcpy(ru.pos, ac->ltm + 12, 12);
+                                    ru.params[0] = ac->window[0];
+                                    ru.params[1] = ac->window[1];
+                                    ru.params[2] = ac->nearPlane;
+                                    ru.params[3] = u.params[3];
+                                    ru.extra[0] = static_cast<float>(ac->projection);
+                                    ru.extra[1] = halfPixel(ac->width);
+                                    ru.extra[2] = halfPixel(ac->height);
+                                    std::memcpy(ru.model, a.ltm, sizeof ru.model);
+                                    ru.model[3] = ru.model[7] = ru.model[11] = 0.f;
+                                    ru.model[15] = 1.f;
+                                    ShadowUniforms su{};
+                                    std::memcpy(su.right, sc.ltm + 0, 12);
+                                    std::memcpy(su.up, sc.ltm + 4, 12);
+                                    std::memcpy(su.at, sc.ltm + 8, 12);
+                                    std::memcpy(su.pos, sc.ltm + 12, 12);
+                                    su.params[0] = sc.window[0];
+                                    su.params[1] = sc.window[1];
+                                    su.params[2] = su.params[3] = halfPixel(128);
+                                    std::memcpy(su.eye, ac->ltm + 12, 12);
+                                    static const float faceRule = [] {
+                                        const char *v = std::getenv("CWREPLAY_SHADOW_FACE");
+                                        return v ? static_cast<float>(std::atoi(v)) : 1.f;
+                                    }();
+                                    su.eye[3] = faceRule;
+                                    std::memcpy(su.centre, sh->centre, sizeof sh->centre);
+                                    const FragmentUniforms none{};
+                                    SDL_BindGPUGraphicsPipeline(pass, pipelineReceiver);
+                                    SDL_PushGPUVertexUniformData(cmd, 0, &ru, sizeof ru);
+                                    SDL_PushGPUVertexUniformData(cmd, 1, &none, sizeof none);
+                                    SDL_PushGPUFragmentUniformData(cmd, 0, &su, sizeof su);
+                                    SDL_GPUTextureSamplerBinding tb{sh->second, samplerClamp};
+                                    SDL_BindGPUFragmentSamplers(pass, 0, &tb, 1);
+                                    const GpuGeometry &gg = gpuGeometry[l->second];
+                                    SDL_DrawGPUPrimitives(pass, gg.total, 1, gg.first, 0);
+                                }
+                                continue;
+                            }
                         if (ac->width == cam->width && ac->height == cam->height)
                         {
                             if (std::find(seen.begin(), seen.end(), a.atomic) != seen.end())
@@ -2186,11 +2989,17 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
                             if (alphaStates && !r.lightmap && textureHasAlpha.count(texture) && textureHasAlpha[texture])
                                 blendNow = true;
                             const int mode = additive ? 2 : blendNow ? 1 : 0;
-                            if ((mode != 0) != (blendPass == 1))
+                            // An additive MatFX dual pass is drawn with the blended atomics, after
+                            // the material's own pass (CAR3's DustSphere: the base pass at alpha 0
+                            // leaves the frame as it was, the dual pass adds its AmbientDust).
+                            static const bool noAdditiveDual = std::getenv("CWREPLAY_NO_ADDITIVE_DUAL") != nullptr;
+                            const bool dualNow = blendPass == 1 && r.additiveDual && !noAdditiveDual;
+                            const bool baseNow = (mode != 0) == (blendPass == 1);
+                            if (!baseNow && !dualNow)
                                 continue;
-                            if (blendPass == 1)
+                            if (baseNow && blendPass == 1)
                                 SDL_BindGPUGraphicsPipeline(pass, mode == 2 ? pipelineAdd : pipelineBlend);
-                            else
+                            else if (baseNow)
                                 SDL_BindGPUGraphicsPipeline(pass, !a.hasStates      ? pipeline
                                                                   : a.states[0] == 0 ? pipelineNoTest
                                                                   : a.states[1] == 0 ? pipelineNoWrite
@@ -2228,8 +3037,39 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
                             if (!gg.lit && mu.lighting[0] < 1.5f)
                                 mu.lighting[0] = 0.f;
                             mu.lighting[1] = gg.prelit ? 1.f : 0.f;
+                            // Additive atomics truncate to 8 bits as the GS does (the particles'
+                            // rule; PRBR 4.5 to 4.3, WIN2 2.4 to 2.3). A material with an additive
+                            // dual pass (the DustSphere) takes the GS's vertex colour as well
+                            // (env.z 3: prelit x material colour in whole 1/128 steps, truncated
+                            // again per pixel): its vertex colours are 0 to 2 of 128, about 1 a
+                            // pass on the GS, 2 unrounded. On PRBR's prelit light beams env.z 3
+                            // scored worse (4.6) than the plain truncation, so it is kept to these.
+                            static const bool addTrunc = std::getenv("CWREPLAY_NO_ADD_TRUNC") == nullptr;
+                            const bool gsVertexColour = r.additiveDual && mu.lighting[0] < 0.5f && gg.prelit;
+                            if (mode == 2 && gsTruncate && addTrunc)
+                                mu.env[2] = gsVertexColour ? 3.f : 1.f;
+                            // RenderWare's cull mode (render state 20, 2: cull back faces) on an
+                            // atomic of the plain pipelines: FHQ1's arched windows are two layers of
+                            // DirtyGlass facing opposite ways, additive; the game draws the near
+                            // one only. CWREPLAY_CULL=0 draws both, 1 or 2 picks the winding.
+                            static const int cullWinding = [] {
+                                const char *c = std::getenv("CWREPLAY_CULL");
+                                return c ? std::atoi(c) : 1;
+                            }();
+                            if (cullWinding && a.hasStates && a.states[7] == 2u &&
+                                (a.pipeline == 0x00b18774u || a.pipeline == 0x00b187a8u))
+                                mu.counts[2] = static_cast<float>(cullWinding);
                             mu.lighting[2] = r.surface[0];
                             mu.lighting[3] = r.surface[2];
+                            // The material's MatFX UV transform this frame (record 20): FHQ2's
+                            // ElectricSpark scrolls its texture out along the rays.
+                            static const bool noUvTransform = std::getenv("CWREPLAY_NO_UV_TRANSFORM") != nullptr;
+                            if (!noUvTransform && r.material < a.uvTransformOn.size() && a.uvTransformOn[r.material])
+                            {
+                                const float *m = &a.uvTransforms[6 * r.material];
+                                mu.uvx[0] = m[0], mu.uvx[1] = m[2], mu.uvx[2] = m[4];
+                                mu.uvy[0] = m[1], mu.uvy[1] = m[3], mu.uvy[2] = m[5], mu.uvy[3] = 1.f;
+                            }
                             static const bool debugRanges = [] {
                                 const char *d = std::getenv("CWREPLAY_DEBUG");
                                 return d && std::string(d) == "2";
@@ -2248,7 +3088,28 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
                                                                 {r.lightmap ? r.lightmap : r.envMap ? r.envMap : grey, sampler}};
                             SDL_BindGPUFragmentSamplers(pass, 0, tsb, 2);
                             const uint32_t first = skinnedDraw ? skin->second.base + (r.first - gg.first) : r.first;
-                            SDL_DrawGPUPrimitives(pass, r.count, 1, first, 0);
+                            if (baseNow)
+                                SDL_DrawGPUPrimitives(pass, r.count, 1, first, 0);
+                            if (dualNow)
+                            {
+                                // Sky2 draws it as the GS's Cs + Cd (FIX 0x80): the dual texture
+                                // times the material colour, alpha ignored, without fog (FGE clear
+                                // on the GS). The dual pass's own UV transform is not captured;
+                                // the base pass's is used.
+                                FragmentUniforms du = mu;
+                                du.mode[0] = 0.f;
+                                du.mode[1] = 1.f;
+                                du.mode[2] = 0.f;
+                                du.env[0] = 0.f;
+                                du.env[2] = !gsTruncate ? 0.f : gsVertexColour ? 3.f : 1.f;
+                                du.fog[3] = 0.f;
+                                SDL_BindGPUGraphicsPipeline(pass, pipelineAdd);
+                                SDL_PushGPUFragmentUniformData(cmd, 0, &du, sizeof du);
+                                SDL_PushGPUVertexUniformData(cmd, 1, &du, sizeof du);
+                                SDL_GPUTextureSamplerBinding dsb[2]{{r.additiveDual, sampler}, {grey, sampler}};
+                                SDL_BindGPUFragmentSamplers(pass, 0, dsb, 2);
+                                SDL_DrawGPUPrimitives(pass, r.count, 1, first, 0);
+                            }
                         }
                         if (skinnedDraw)
                             SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
@@ -2278,7 +3139,7 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
                     u.params[2] = ac->nearPlane;
                     u.extra[0] = static_cast<float>(ac->projection); u.extra[1] = halfPixel(ac->width); u.extra[2] = halfPixel(ac->height);
                     u.params[3] = 20000.f;
-                    SDL_BindGPUGraphicsPipeline(pass, pd.additive ? pipelineAdd : pipelineBlend);
+                    SDL_BindGPUGraphicsPipeline(pass, pd.subtract ? pipelineSub : pd.additive ? pipelineAdd : pipelineBlend);
                     SDL_BindGPUVertexBuffers(pass, 0, &pb, 1);
                     SDL_PushGPUVertexUniformData(cmd, 0, &u, sizeof u);
                     FragmentUniforms mu{};
@@ -2327,27 +3188,56 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
                     mu.lighting[1] = 1.f;
                     SDL_PushGPUFragmentUniformData(cmd, 0, &mu, sizeof mu);
                     SDL_PushGPUVertexUniformData(cmd, 1, &mu, sizeof mu);
-                    SDL_GPUTextureSamplerBinding tsb[2]{{dr.texture, sampler}, {grey, sampler}};
+                    SDL_GPUTextureSamplerBinding tsb[2]{{dr.texture, dr.clamp ? samplerClamp : sampler}, {grey, sampler}};
                     SDL_BindGPUFragmentSamplers(pass, 0, tsb, 2);
                     SDL_DrawGPUPrimitives(pass, dr.count, 1, dr.first, 0);
                 }
             }
             // The 2D layer over the 3D, in the game's order.
-            if (!draws2D.empty() && buffer2D)
+            const bool any2D = std::any_of(draws2D.begin(), draws2D.end(), [&](const Draw2D &dr)
+                                           { return dr.cameraIndex == cameraPass && !dr.background; });
+            if (any2D && buffer2D)
             {
+                if (use2DDepth)
+                {
+                    SDL_EndGPURenderPass(pass);
+                    SDL_GPUColorTargetInfo keep = colour;
+                    keep.load_op = SDL_GPU_LOADOP_LOAD;
+                    SDL_GPUDepthStencilTargetInfo ds2 = ds;
+                    ds2.texture = depth2D;
+                    ds2.load_op = depth2DCleared ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR;
+                    ds2.store_op = SDL_GPU_STOREOP_STORE;
+                    depth2DCleared = true;
+                    pass = SDL_BeginGPURenderPass(cmd, &keep, 1, &ds2);
+                }
                 SDL_GPUBufferBinding b2{buffer2D, 0};
                 SDL_BindGPUVertexBuffers(pass, 0, &b2, 1);
                 for (const Draw2D &dr : draws2D)
                 {
-                    if (dr.cameraIndex != cameraPass)
+                    if (dr.cameraIndex != cameraPass || dr.background)
                         continue;
-                    SDL_BindGPUGraphicsPipeline(pass, dr.mode == 3   ? pipeline2DSub
-                                                      : dr.mode == 2 ? pipeline2DAdd
-                                                      : dr.mode == 1 ? pipeline2DBlend
-                                                                     : pipeline2DOpaque);
+                    if (use2DDepth)
+                        SDL_BindGPUGraphicsPipeline(pass, pipeline2DZ[dr.mode][dr.zTest ? 1 : 0][dr.zWrite ? 1 : 0]);
+                    else if (dr.mode == 4)
+                        continue;
+                    else
+                        SDL_BindGPUGraphicsPipeline(pass, dr.mode == 3   ? pipeline2DSub
+                                                          : dr.mode == 2 ? pipeline2DAdd
+                                                          : dr.mode == 1 ? pipeline2DBlend
+                                                                         : pipeline2DOpaque);
                     SDL_GPUTextureSamplerBinding tsb{dr.texture, dr.clamp ? samplerClamp : sampler};
                     SDL_BindGPUFragmentSamplers(pass, 0, &tsb, 1);
                     SDL_DrawGPUPrimitives(pass, dr.count, 1, dr.first, 0);
+                }
+                if (use2DDepth)
+                {
+                    // Back to the 3D depth for the next camera pass.
+                    SDL_EndGPURenderPass(pass);
+                    SDL_GPUColorTargetInfo keep = colour;
+                    keep.load_op = SDL_GPU_LOADOP_LOAD;
+                    SDL_GPUDepthStencilTargetInfo ds3 = ds;
+                    ds3.load_op = SDL_GPU_LOADOP_LOAD;
+                    pass = SDL_BeginGPURenderPass(cmd, &keep, 1, &ds3);
                 }
             }
         }
@@ -2416,6 +3306,9 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
                 continue;
             lerp(it->second->ltm, b.atomics[i].ltm, f.atomics[i].ltm, 16);
             lerp(it->second->sphere, b.atomics[i].sphere, f.atomics[i].sphere, 4);
+            if (it->second->morphWeights.size() == b.atomics[i].morphWeights.size() && !b.atomics[i].morphWeights.empty())
+                lerp(it->second->morphWeights.data(), b.atomics[i].morphWeights.data(), f.atomics[i].morphWeights.data(),
+                     static_cast<int>(b.atomics[i].morphWeights.size()));
         }
         for (auto &[address, h] : f.hierarchies)
         {
@@ -2448,10 +3341,15 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
         offscreenFrames.clear();
         for (size_t i = 0; i < capture.frames.size(); ++i)
         {
-            // Frames during a Bink movie: the game shows the movie (the GS picture), not the scene.
-            if (capture.frames[i].moviePlaying)
+            // Frames during a Bink movie: the game's frame dumps are black there (the movie goes
+            // straight into the frame buffer), so scoring leaves them out. CWREPLAY_MOVIES=1
+            // renders them (record 21 carries the movie).
+            static const bool movies = std::getenv("CWREPLAY_MOVIES") != nullptr;
+            if (capture.frames[i].moviePlaying && !(movies && capture.frames[i].movie.rgba))
                 continue;
             const std::string id = std::to_string(capture.frames[i].frame);
+            if (o.runs && i + 1 < capture.frames.size() && capture.frames[i + 1].frame == capture.frames[i].frame + 1)
+                continue; // a lead-in frame
             if (o.frames == "all" || ("," + o.frames + ",").find("," + id + ",") != std::string::npos)
                 offscreenFrames.push_back(i);
         }
@@ -2482,6 +3380,20 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
                 drawFrame(cmd, offscreen, f);
         }
         const size_t drawn = drawFrame(cmd, offscreen, f, keepHistory);
+        // Checks: CWREPLAY_OVERLAY=FILE.rgba with CWREPLAY_OVERLAY_SIZE=WxH draws a game window
+        // overlay picture (as CW_OVERLAY_DUMP saves them) over the frame, as in the game window.
+        static const bool overlayLoaded = [&] {
+            const char *path = std::getenv("CWREPLAY_OVERLAY");
+            const char *size = std::getenv("CWREPLAY_OVERLAY_SIZE");
+            if (!path || !size || std::sscanf(size, "%dx%d", &overlayWidth, &overlayHeight) != 2)
+                return false;
+            std::ifstream in(path, std::ios::binary);
+            overlayRgba.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            overlayDirty = true;
+            return true;
+        }();
+        if (overlayLoaded)
+            drawOverlay(cmd, offscreen);
         SDL_GPUTransferBufferCreateInfo tbi{};
         tbi.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
         tbi.size = static_cast<Uint32>(width * height * 4);
@@ -2535,8 +3447,38 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
         saveFrame(*b, "_b", true, true);
         return 0;
     }
+    // A lead-in frame: drawn into the history, not saved.
+    auto drawOnly = [&](const cw::asset::CaptureFrame &f, bool prime)
+    {
+        SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(device);
+        if (prime)
+        {
+            historyValid = false;
+            drawFrame(cmd, offscreen, f);
+            static const int passes = std::getenv("CWREPLAY_PRIME_PASSES") ? std::atoi(std::getenv("CWREPLAY_PRIME_PASSES")) : 12;
+            const bool feedback = std::any_of(f.im2d.begin(), f.im2d.end(),
+                                              [&](const auto &d2) { return isCameraRaster(d2.raster); });
+            for (int k = 0; feedback && k < passes; ++k)
+                drawFrame(cmd, offscreen, f);
+        }
+        drawFrame(cmd, offscreen, f, true);
+        SDL_SubmitGPUCommandBuffer(cmd);
+    };
     for (size_t index : offscreenFrames)
-        renderToFile(index);
+    {
+        size_t first = index;
+        while (o.runs && first > 0 && capture.frames[first - 1].frame + 1 == capture.frames[first].frame &&
+               !capture.frames[first - 1].moviePlaying)
+            --first;
+        if (first == index)
+        {
+            renderToFile(index);
+            continue;
+        }
+        for (size_t k = first; k < index; ++k)
+            drawOnly(capture.frames[k], k == first);
+        saveFrame(capture.frames[index], "", false, true);
+    }
     // --follow with --offscreen: keep reading while the game writes; every 10 s draw the newest
     // complete frame; stop when the file has not grown for 10 s (a check of the live path).
     if (o.follow && !o.offscreen.empty())
@@ -2659,12 +3601,15 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
                 // it while the GS shows their picture. Loading and briefing pictures (raster draws)
                 // are drawn here.
                 const auto &newest = capture.frames.back();
-                if (!newest.atomics.empty() || !newest.im2d.empty() || !newest.rasterDraws.empty())
+                if (!newest.atomics.empty() || !newest.im2d.empty() || !newest.rasterDraws.empty() || newest.movie.rgba)
                     lastLiveFrameAt = SDL_GetTicks();
             }
             if (embed)
             {
-                const bool visible = SDL_GetTicks() - lastLiveFrameAt < 500 &&
+                if (embed->overlay && embed->overlay(embed->context, overlayRgba, &overlayWidth, &overlayHeight))
+                    overlayDirty = true;
+                // A menu over the game pauses it: the last frame stays up under the menu.
+                const bool visible = (embed->holdLastFrame || !overlayRgba.empty() || SDL_GetTicks() - lastLiveFrameAt < 500) &&
                                      !(embed->hidden && embed->hidden(embed->context));
                 int cw = 0, ch = 0;
                 if (embed->place)
@@ -2704,6 +3649,7 @@ int cwreplayRun(int argc, char **argv, const cw::replay::Embed *embed)
             // once per game frame, as the game blends once per frame.
             const cw::asset::CaptureFrame view = liveView();
             const size_t drawn = drawFrame(cmd, swap, view, liveFresh, swapWidth, swapHeight);
+            drawOverlay(cmd, swap);
             if (embed && embed->log && SDL_GetTicks() - liveTitleAt >= 5000)
             {
                 liveTitleAt = SDL_GetTicks();

@@ -113,9 +113,11 @@ namespace cw::host
             }
             if (getRegU32(ctx, 2) == 0u || port != 0u || slot != 0u)
                 return;
-            // The frame clock (--pad-clock frames) counts presented game frames at 30 a second, so
-            // a script presses on the same game frame on every run, whatever the host's speed.
-            const double now = g_frameClock ? static_cast<double>(gameFrames()) / 30.0
+            // The frame clock (--pad-clock frames) counts presented game frames in game time (two
+            // ticks of 1/60 s each at 30 fps, one at 60: recorder.h), so a script presses on the
+            // same game frame on every run, whatever the host's speed, and at the same game time
+            // at either frame rate.
+            const double now = g_frameClock ? gameFrameSeconds()
                                             : std::chrono::duration<double>(std::chrono::steady_clock::now() - g_start).count();
             static unsigned reads = 0;
             if (++reads % 50 == 0)

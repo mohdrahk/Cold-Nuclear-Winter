@@ -22,7 +22,7 @@ for D in "$SWEEP"/*/; do
     (
         cd "$(dirname "$REPLAY")" || exit 1
         "./$(basename "$REPLAY")" --disc "$(cygpath -w "$DISC")" --level "" --capture "$(cygpath -w "$D/scene.cwsc")" \
-            --frames all --scale 1 --offscreen "$(cygpath -w "$D/render")\\r_%d.bmp" > "$D/render.log" 2>&1
+            --frames all --runs --scale 1 --offscreen "$(cygpath -w "$D/render")\\r_%d.bmp" > "$D/render.log" 2>&1
     )
     python -I "$ROOT/tools/render/pair_frames.py" "$D/render" "$D/gs" "$D/worst" --capture "$D/scene.cwsc" > "$D/pair.txt" 2>&1
     frames=$(grep -o "^[0-9]* frames at delay" "$D/pair.txt" | grep -o "^[0-9]*")

@@ -11,13 +11,17 @@
 
 namespace cw::host
 {
+    // Written as settings_version in [general]. 3: 0.3, whose fast loading differs from the one
+    // older files saved off (parseSettings).
+    inline constexpr int kSettingsVersion = 3;
+
     struct Settings
     {
         // [general]
         bool skipIntros = false;
         bool pauseOnFocusLoss = true;
         bool checkForUpdates = true;
-        bool fastLoading = false; // run faster than real time while the game is silent and idle
+        bool fastLoading = true; // run as fast as the PC allows while a level loads (load_speed.cpp)
         // [input]
         double stickDeadzone = 0.15; // 0.0 to 0.9
         std::string padDevice = "";  // empty: the first controller found
@@ -28,7 +32,8 @@ namespace cw::host
         std::string renderer = "parallel"; // "parallel" (paraLLEl-GS) or "pcsx2" (cw-gs.dll, docs/PCSX2_GS.md)
         std::string pcsx2Api = "dx11";     // renderer = "pcsx2": "dx11", "dx12" or "vulkan"
         int pcsx2Scale = 2;                // renderer = "pcsx2": internal resolution, 1 to 4
-        bool native = false;               // draw with the native renderer (cw-native.dll) over the GS picture
+        bool native = false;               // draw with the native renderer (cw-native.dll); the GS then draws nothing
+        int frameRate = 60;                // 60 or 30: 60 halves each level's frame interval (src/host/frame_rate.cpp)
     };
 
     // Reads settings from text. Never throws and never fails: anything it can't use keeps its

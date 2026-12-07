@@ -18,7 +18,7 @@
 #include <vector>
 
 #ifndef CW_VERSION
-#define CW_VERSION "0.2.0"
+#define CW_VERSION "0.3.0"
 #endif
 
 namespace cw::host

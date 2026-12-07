@@ -19,7 +19,7 @@ is known not to work yet. The game checks this repository's releases for updates
 
 Licence: GPL-3.0 (LICENSE), because it builds on PS2Recomp (https://github.com/ran-j/PS2Recomp).
 Other components and their licences: THIRD_PARTY_NOTICES.md. This tree is the source of
-everything in the release zip 0.2.0 (snapshot of commit `3a000e8aa5bbed98dcee60943d4f05139df95046`; each release has a
+everything in the release zip 0.3.0 (snapshot of commit `cf5f695a1cc4b7ac1a9acb66910f5ee2df80409e`; each release has a
 matching `source-v<version>` tag here).
 
 ### Layout

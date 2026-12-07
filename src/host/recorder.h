@@ -18,6 +18,9 @@ namespace cw::host
     void installFrameClock(PS2Runtime &runtime);
     // Game frames presented so far (0 before the first, or without a frame clock).
     uint64_t gameFrames();
+    // Game time by the same clock, in seconds: two ticks of 1/60 s a frame at 30 fps (frames / 30)
+    // and one at 60 (frame_rate = 60), so a script timed by it sees the same game time at both.
+    double gameFrameSeconds();
 
     // --record PATH: the frame clock plus a text log at PATH.
     bool installRecorder(PS2Runtime &runtime, const std::string &path, unsigned hashEvery = 30);

@@ -1,0 +1,191 @@
+From 4e51843e9ac198c318c8775f519b93bf2df20a57 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Wed, 25 Nov 2026 12:13:05 +0300
+Subject: [PATCH] Overlays as a picture for a host window over the game window
+
+With an overlay sink set (ps2x::setOverlaySink), the window loop draws the FPS
+counter, the F1 menu, the quit question and the host's debug UI into a
+transparent render texture of the window's size (colour over, alpha as
+coverage, so the colour comes out premultiplied), reads it back and hands it
+over top row first; nullptr once nothing is drawn. Overlay drawers call
+markOverlayDrawn(), so the picture is read back only when there is one.
+Without a sink the overlays are drawn on the window as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ps2xRuntime/include/runtime/settings_menu.h | 14 +++++
+ ps2xRuntime/src/lib/ps2_runtime.cpp         | 65 ++++++++++++++++++---
+ ps2xRuntime/src/lib/settings_menu.cpp       | 26 +++++++++
+ 3 files changed, 97 insertions(+), 8 deletions(-)
+
+diff --git a/ps2xRuntime/include/runtime/settings_menu.h b/ps2xRuntime/include/runtime/settings_menu.h
+index 13ad2d1..e44bc2d 100644
+--- a/ps2xRuntime/include/runtime/settings_menu.h
++++ b/ps2xRuntime/include/runtime/settings_menu.h
+@@ -24,6 +24,20 @@ bool settingsMenuCapturesInput();
+ // window has shown so far.
+ void drawSettingsOverlay(uint64_t framesShown);
+ 
++// A host that draws the game in a window of its own over the game window (Cold Winter's
++// cw-native.dll) takes the overlays as a picture instead: with a sink set, the window loop
++// draws the FPS counter, this menu, the quit question and the host's debug UI into a
++// transparent picture of the window's size and hands it over (RGBA, top row first, colour
++// premultiplied by alpha), then once nullptr when nothing is drawn any more. Called on the
++// window thread; the sink copies what it keeps.
++using OverlaySink = void (*)(const uint8_t *rgba, int width, int height);
++void setOverlaySink(OverlaySink sink);
++OverlaySink overlaySink();
++// An overlay drawer says it drew something in this window loop pass (drawSettingsOverlay does;
++// a host's debug UI calls it), so the picture is read back only when there is one.
++void markOverlayDrawn();
++bool takeOverlayDrawn();
++
+ // Quitting asks first. The window's close button opens the question (requestQuitConfirmation);
+ // so does Escape while the game says Escape should not reach it (a race: the runner calls
+ // setEscapeAsksToQuit), and elsewhere Escape is the game's back button. The game is paused
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 7b4efb1..9f540a1 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -3137,6 +3137,59 @@ PS2Runtime::RunResult PS2Runtime::run(const RunOptions &options)
+     uint64_t drawnSerial = std::numeric_limits<uint64_t>::max();
+     uint64_t framesShown = 0;
+     uint32_t shownWidth = FB_WIDTH, shownHeight = DEFAULT_DISPLAY_HEIGHT;
++    // The overlays (FPS counter, F1 menu, quit question, the host's debug UI). With an overlay
++    // sink (ps2x::setOverlaySink: a host window covers this one) they go into a transparent
++    // picture of the window's size, read back and handed over only when one was drawn.
++    RenderTexture2D overlayTarget{};
++    std::vector<uint8_t> overlayPixels;
++    bool overlaySent = false;
++    auto drawOverlays = [&]()
++    {
++        const ps2x::OverlaySink sink = ps2x::overlaySink();
++        const int w = std::max(1, GetScreenWidth()), h = std::max(1, GetScreenHeight());
++        if (sink)
++        {
++            if (overlayTarget.id == 0 || overlayTarget.texture.width != w || overlayTarget.texture.height != h)
++            {
++                if (overlayTarget.id != 0)
++                    UnloadRenderTexture(overlayTarget);
++                overlayTarget = LoadRenderTexture(w, h);
++            }
++            BeginTextureMode(overlayTarget);
++            ClearBackground(BLANK);
++            // Colour over, alpha as coverage: on a clear target the colour comes out premultiplied.
++            rlSetBlendFactorsSeparate(RL_SRC_ALPHA, RL_ONE_MINUS_SRC_ALPHA, RL_ONE, RL_ONE_MINUS_SRC_ALPHA, RL_FUNC_ADD, RL_FUNC_ADD);
++            BeginBlendMode(BLEND_CUSTOM_SEPARATE);
++        }
++        ps2x::drawSettingsOverlay(framesShown);
++        if (m_debugUiInitialized && m_debugUiDrawCallback)
++            m_debugUiDrawCallback(*this, m_debugUiUserData);
++        const bool drawn = ps2x::takeOverlayDrawn();
++        if (!sink)
++            return;
++        EndBlendMode();
++        EndTextureMode();
++        if (drawn)
++        {
++            Image image = LoadImageFromTexture(overlayTarget.texture);
++            if (image.data && image.width == w && image.height == h && image.format == PIXELFORMAT_UNCOMPRESSED_R8G8B8A8)
++            {
++                // OpenGL's rows start at the bottom.
++                const size_t row = size_t(w) * 4u;
++                overlayPixels.resize(row * size_t(h));
++                for (int y = 0; y < h; ++y)
++                    std::memcpy(overlayPixels.data() + size_t(y) * row, static_cast<const uint8_t *>(image.data) + size_t(h - 1 - y) * row, row);
++                sink(overlayPixels.data(), w, h);
++                overlaySent = true;
++            }
++            UnloadImage(image);
++        }
++        else if (overlaySent)
++        {
++            sink(nullptr, 0, 0);
++            overlaySent = false;
++        }
++    };
+     // Gaps between the last frames shown, printed with an F9 mark; a frame late by more than
+     // two VSyncs is also reported (one line a second at most).
+     std::array<float, 150> frameGaps{};
+@@ -3239,9 +3292,7 @@ PS2Runtime::RunResult PS2Runtime::run(const RunOptions &options)
+                 m_gs.latchHostPresentationFrame(); // the vsync reaches cw-gs.dll through Present
+             BeginDrawing();
+             ClearBackground(BLACK);
+-            ps2x::drawSettingsOverlay(framesShown);
+-            if (m_debugUiInitialized && m_debugUiDrawCallback)
+-                m_debugUiDrawCallback(*this, m_debugUiUserData);
++            drawOverlays();
+             EndDrawing();
+         }
+         else
+@@ -3286,11 +3337,7 @@ PS2Runtime::RunResult PS2Runtime::run(const RunOptions &options)
+         BeginBlendMode(BLEND_CUSTOM);
+         DrawTexturePro(picture.texture, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+         EndBlendMode();
+-        ps2x::drawSettingsOverlay(framesShown);
+-        if (m_debugUiInitialized && m_debugUiDrawCallback)
+-        {
+-            m_debugUiDrawCallback(*this, m_debugUiUserData);
+-        }
++        drawOverlays();
+         EndDrawing();
+         // With vsync, a swap made while the monitor has a frame still to show waits for it inside
+         // NVIDIA's driver, holding a lock the GS backend's Vulkan calls also take: the game fell to
+@@ -3364,6 +3411,8 @@ PS2Runtime::RunResult PS2Runtime::run(const RunOptions &options)
+     }
+     ps2x::shared_frames::stopWindow();
+     ps2x::pcsx2_gs::shutdown();
++    if (overlayTarget.id != 0)
++        UnloadRenderTexture(overlayTarget);
+     UnloadTexture(frameTex);
+     CloseWindow();
+ 
+diff --git a/ps2xRuntime/src/lib/settings_menu.cpp b/ps2xRuntime/src/lib/settings_menu.cpp
+index 615b022..6f63f96 100644
+--- a/ps2xRuntime/src/lib/settings_menu.cpp
++++ b/ps2xRuntime/src/lib/settings_menu.cpp
+@@ -135,6 +135,8 @@ namespace
+     // Resolutions: the PS2's at one sample a pixel, twice it from 4 (or, with supersampling,
+     // 8 averaged in pairs), four times from 16.
+     std::atomic<uint32_t> g_pictureWidth{0u}, g_pictureHeight{0u};
++    std::atomic<ps2x::OverlaySink> g_overlaySink{nullptr};
++    bool g_overlayDrawn = false; // window thread only
+ 
+     int resolutionScale(const ps2x::HostSettings &s)
+     {
+@@ -686,8 +688,32 @@ namespace ps2x
+         return g_captures.load(std::memory_order_acquire);
+     }
+ 
++    void setOverlaySink(OverlaySink sink)
++    {
++        g_overlaySink.store(sink, std::memory_order_release);
++    }
++
++    OverlaySink overlaySink()
++    {
++        return g_overlaySink.load(std::memory_order_acquire);
++    }
++
++    void markOverlayDrawn()
++    {
++        g_overlayDrawn = true;
++    }
++
++    bool takeOverlayDrawn()
++    {
++        const bool drawn = g_overlayDrawn;
++        g_overlayDrawn = false;
++        return drawn;
++    }
++
+     void drawSettingsOverlay(uint64_t framesShown)
+     {
++        if (hostSettings().showFps || g_menu.open || g_quitQuestion)
++            markOverlayDrawn();
+         if (hostSettings().showFps)
+             drawFps(framesShown);
+         if (g_menu.open)
+-- 
+2.54.0.windows.1
+

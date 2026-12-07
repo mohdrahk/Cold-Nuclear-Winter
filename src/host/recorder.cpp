@@ -93,10 +93,18 @@ namespace cw::host
         }();
 
         uint64_t g_stopFrame = 0u;
+        // Game time in ticks of 1/60 s, counted per frame: the Ticker's last n (gp-0x4020,
+        // src/host/frame_rate.cpp) capped at 2, and 2 before any Ticker runs. At 30 fps n is never
+        // below 2, so this is exactly two ticks a frame, as before frame_rate = 60.
+        std::atomic<uint64_t> g_ticks{0};
+        constexpr uint32_t kFrameTicks = 0x00715fd0u;
 
         void showRasterHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             g_original(rdram, ctx, runtime);
+            uint32_t n = 0;
+            std::memcpy(&n, rdram + kFrameTicks, sizeof n);
+            g_ticks.fetch_add(n == 1 ? 1u : 2u, std::memory_order_relaxed);
             const uint64_t frame = g_frames.fetch_add(1, std::memory_order_relaxed) + 1u;
             if (g_stopFrame != 0u && frame == g_stopFrame)
             {
@@ -151,6 +159,11 @@ namespace cw::host
     uint64_t gameFrames()
     {
         return g_frames.load(std::memory_order_relaxed);
+    }
+
+    double gameFrameSeconds()
+    {
+        return static_cast<double>(g_ticks.load(std::memory_order_relaxed)) / 60.0;
     }
 
     bool installRecorder(PS2Runtime &runtime, const std::string &path, unsigned hashEvery)

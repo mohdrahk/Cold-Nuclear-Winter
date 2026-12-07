@@ -44,6 +44,8 @@
 #include "rw_watch.h"
 #include "settings.h"
 #include "widescreen.h"
+#include "frame_rate.h"
+#include "load_speed.h"
 #include "recorder.h"
 #include "movie_skip.h"
 #include "game_clock.h"
@@ -56,6 +58,7 @@
 #include "start_level.h"
 #include "trace.h"
 #include "updater.h"
+#include "update_prompt.h"
 
 #include "ps2_runtime.h"
 #include "runtime/ee_idle_loops.h"
@@ -138,6 +141,7 @@ namespace
         unsigned recordEvery = 30;   // --record-every N: RAM hash every N frames
         std::string captureScene;    // --capture-scene PATH: R0 scene capture (scene_capture.h)
         unsigned captureEvery = 1;   // --capture-every N
+        unsigned captureRun = 1;     // --capture-run N: also the N-1 frames before each Nth
         std::string sceneRing;       // --scene-ring [NAME]: R5 live link to cwreplay --live
         bool native = false;         // --native: the native renderer in the game window (native_renderer.h)
         std::string updateApi; // --update-check/--update-apply: release API base
@@ -160,7 +164,7 @@ namespace
                      "usage: coldwinter [--disc PATH] [--elf PATH] [--game PATH] [--data PATH]\n"
                      "                  [--trace] [--trace-calls N] [--repo PATH] [--seconds N]\n"
                      "                  [--stop-on-disc-miss] [--check] [--rwa-stand-in] [--no-movies] [--rw-watch] [--bink-watch] [--pad SPEC] [--pad-file PATH]\n"
-                     "                  [--pad-clock frames|wall] [--deterministic] [--frames N] [--record PATH [--record-every N]] [--capture-scene PATH [--capture-every N]] [--scene-ring [NAME]] [--native]\n"
+                     "                  [--pad-clock frames|wall] [--deterministic] [--frames N] [--record PATH [--record-every N]] [--capture-scene PATH [--capture-every N [--capture-run N]]] [--scene-ring [NAME]] [--native]\n"
                      "                  [--play-movie PATH]  play a .BIK with FFmpeg before the game\n");
         std::exit(2);
     }
@@ -973,6 +977,8 @@ int main(int argc, char **argv)
             o.captureScene = value();
         else if (a == "--capture-every")
             o.captureEvery = static_cast<unsigned>(std::atoi(value()));
+        else if (a == "--capture-run")
+            o.captureRun = static_cast<unsigned>(std::atoi(value()));
         else if (a == "--native")
             o.native = true;
         else if (a == "--scene-ring")
@@ -1045,13 +1051,23 @@ int main(int argc, char **argv)
     ps2x::hostSettings().padDevice = settings.padDevice;
     ps2x::hostSettings().aspect = settings.aspect;
     ps2x::hostSettings().renderer = settings.renderer;
+    // With the native renderer the GS draws nothing (docs/NATIVE_PORT.md, R7): the runtime's null
+    // GS follows the GIF stream only for what the game reads back. CW_NATIVE_GS=1 keeps the GS
+    // renderer drawing under the native picture (to compare, or to see loads and boot).
+    if ((o.native || settings.native) && !std::getenv("CW_NATIVE_GS"))
+    {
+        if (fs::exists(exeDir / "cw-native.dll"))
+            ps2x::hostSettings().renderer = "none";
+        else
+            std::fprintf(stderr, "[native] no cw-native.dll beside the game; the GS draws the game\n");
+    }
     ps2x::hostSettings().pcsx2Api = settings.pcsx2Api;
     ps2x::hostSettings().pcsx2Scale = settings.pcsx2Scale;
     std::printf("[settings] %s: skip_intros=%d pause_on_focus_loss=%d volume=%d stick_deadzone=%.2f "
-                "fast_loading=%d pad_device=%s\n",
+                "fast_loading=%d pad_device=%s frame_rate=%d\n",
                 settingsPath.string().c_str(), settings.skipIntros ? 1 : 0, settings.pauseOnFocusLoss ? 1 : 0,
                 settings.masterVolume, settings.stickDeadzone, settings.fastLoading ? 1 : 0,
-                settings.padDevice.empty() ? "(first)" : settings.padDevice.c_str());
+                settings.padDevice.empty() ? "(first)" : settings.padDevice.c_str(), settings.frameRate);
     if (!settings.padDevice.empty())
         std::fprintf(stderr, "[settings] pad_device=\"%s\": only that controller is opened\n",
                      settings.padDevice.c_str());
@@ -1174,6 +1190,11 @@ int main(int argc, char **argv)
     PS2Runtime runtime;
     // F10 settings overlay, drawn by the runtime's debug UI hook inside its frame loop.
     cw::host::installOverlay(runtime, settingsPath, settings);
+    // The update check at launch (check_for_updates, on by default), on its own thread; the
+    // overlay's Updates row shows the answer and installs on Enter (update_prompt.h).
+    if (settings.checkForUpdates)
+        cw::host::startUpdateCheck(o.updateApi.empty() ? cw::host::kDefaultUpdateApi : o.updateApi,
+                                   o.updateAllowHttp, exeDir);
     // VU1 with VIF1 and the GIF, and GS submission, on their own threads, as Burnout
     // Dominator Reversed's port runs them. CW_GS_THREAD=0 keeps them on the game thread.
     const char *gsThread = std::getenv("CW_GS_THREAD");
@@ -1215,6 +1236,8 @@ int main(int argc, char **argv)
     // The in-engine speech never reaches the SPU2 voice; play the decoded line on the host.
     installSpeech(runtime, *disc);
     cw::host::installWidescreen(runtime);
+    cw::host::installFrameRate(runtime, settings.frameRate);
+    cw::host::installLoadSpeed(runtime);
     if (o.rwWatch)
         cw::host::installRwWatch(runtime);
     if (o.rwWorld)
@@ -1227,11 +1250,12 @@ int main(int argc, char **argv)
         usage("--record: can't write the record file");
     if (o.frames != 0)
         cw::host::stopAfterFrames(runtime, o.frames);
-    if ((o.native || settings.native) && !cw::host::installNativeRenderer(runtime, o.disc.string()))
+    if ((o.native || settings.native) &&
+        !cw::host::installNativeRenderer(runtime, o.disc.string(), ps2x::hostSettings().renderer == "none"))
         std::fprintf(stderr, "[native] can't create the scene ring; the GS picture stays\n");
     else if (!o.sceneRing.empty() && !o.native && !settings.native && !cw::host::installSceneRing(runtime, o.sceneRing))
         usage("--scene-ring: can't create the ring (see the [scene] line)");
-    if (!o.captureScene.empty() && !cw::host::installSceneCapture(runtime, o.captureScene, o.captureEvery))
+    if (!o.captureScene.empty() && !cw::host::installSceneCapture(runtime, o.captureScene, o.captureEvery, o.captureRun))
         usage("--capture-scene: can't capture (see the [scene] line)");
     if (o.padClockFrames)
         cw::host::setPadClockFrames(runtime);
@@ -1340,7 +1364,14 @@ int main(int argc, char **argv)
         const int rc = std::system(shellCommand.c_str());
         std::fprintf(stderr, "[movie] player exited with %d\n", rc);
     }
-    runtime.run();
+    {
+        // CW_STATUS_SECONDS=N: the runtime's status line (VSync, the EE's PC and RA, IOP and SPU2
+        // counters) every N seconds of host time, to see where a stalled run sits.
+        PS2Runtime::RunOptions runOptions;
+        if (const char *status = std::getenv("CW_STATUS_SECONDS"))
+            runOptions.statusInterval = std::chrono::milliseconds(static_cast<long long>(std::atof(status) * 1000.0));
+        runtime.run(runOptions);
+    }
     done.store(true);
     cw::host::closeRecorder();
     cw::host::closeSceneCapture();

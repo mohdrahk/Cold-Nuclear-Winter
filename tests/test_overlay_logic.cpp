@@ -89,6 +89,24 @@ int main()
     m.row = 5;
     CHECK(!applyOverlayKeys(m, key(&OverlayKeys::right)));
 
+    // The frame rate row: any change switches between 60 and 30.
+    m.row = kOverlayFrameRateRow;
+    CHECK(m.settings.frameRate == 60);
+    CHECK(applyOverlayKeys(m, key(&OverlayKeys::left)));
+    CHECK(m.settings.frameRate == 30);
+    CHECK(applyOverlayKeys(m, key(&OverlayKeys::enter)));
+    CHECK(m.settings.frameRate == 60);
+
+    // The Updates row: Left does nothing, Enter and Right ask for the install, no setting changes.
+    m.row = kOverlayUpdateRow;
+    CHECK(!applyOverlayKeys(m, key(&OverlayKeys::left)));
+    CHECK(!m.installRequested);
+    CHECK(!applyOverlayKeys(m, key(&OverlayKeys::enter)));
+    CHECK(m.installRequested);
+    m.installRequested = false;
+    CHECK(!applyOverlayKeys(m, key(&OverlayKeys::right)));
+    CHECK(m.installRequested);
+
     // Escape closes, F10 toggles closed too.
     applyOverlayKeys(m, key(&OverlayKeys::escape));
     CHECK(!m.open);

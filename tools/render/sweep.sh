@@ -12,7 +12,8 @@
 #
 # Paths are passed to the game as Windows paths (cygpath -w); the run length is SWEEP_SECONDS
 # (default 250) with tools/render/sweep.pad (or the pad file SWEEP_PAD names), a capture every
-# 30 game frames.
+# 30 game frames, each with the SWEEP_RUN - 1 frames before it (default 8: a run of 8) so the
+# native render builds the game's post-pass blur from the frames before (cwreplay --runs).
 #
 # SWEEP_JOBS=N (or -j N before GAME_DIR) runs N levels at once. Each job runs the game from its own
 # hard-linked copy of GAME_DIR under OUT_DIR/jobs/<n> (tools/render/job_folder.sh): instances in one
@@ -36,6 +37,7 @@ if [ ${#LEVELS[@]} -eq 0 ]; then
 fi
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 SECONDS_RUN=${SWEEP_SECONDS:-250}
+RUN=${SWEEP_RUN:-8}
 PAD=$(cygpath -w "${SWEEP_PAD:-$ROOT/tools/render/sweep.pad}")
 REPLAY=${SWEEP_REPLAY:-$ROOT/build/cwreplay/cwreplay.exe}
 mkdir -p "$OUT"
@@ -52,7 +54,7 @@ sweep_level() {
         PS2X_DUMP_FRAMES_DIR=$(cygpath -w "$D/gs") PS2X_DUMP_FRAMES_EVERY=0 \
             timeout $((SECONDS_RUN + 80)) ./coldwinter.exe --disc "$(cygpath -w "$DISC")" \
             --data "$(cygpath -w "$D/userdata")" --start-level "$L" --pad-file "$PAD" \
-            --capture-scene "$(cygpath -w "$D/scene.cwsc")" --capture-every 30 \
+            --capture-scene "$(cygpath -w "$D/scene.cwsc")" --capture-every 30 --capture-run "$RUN" \
             --seconds "$SECONDS_RUN" > "$D/game.log" 2>&1
     )
     grep -a "\[scene\] [0-9]" "$D/game.log" | head -1 | sed "s/^/$L /"
@@ -65,7 +67,7 @@ sweep_level() {
     (
         cd "$(dirname "$REPLAY")" || exit 1
         "./$(basename "$REPLAY")" --disc "$(cygpath -w "$DISC")" --level "" --capture "$(cygpath -w "$D/scene.cwsc")" \
-            --frames all --scale 1 --offscreen "$(cygpath -w "$D/render")\\r_%d.bmp" > "$D/render.log" 2>&1
+            --frames all --runs --scale 1 --offscreen "$(cygpath -w "$D/render")\\r_%d.bmp" > "$D/render.log" 2>&1
     )
     python -I "$ROOT/tools/render/pair_frames.py" "$D/render" "$D/gs" "$D/worst" > "$D/pair.txt" 2>&1
     local frames score

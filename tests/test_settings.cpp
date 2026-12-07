@@ -144,6 +144,16 @@ int main()
         const Settings back = parseSettings(formatSettings(p), &w);
         CHECK(back.renderer == "pcsx2" && back.pcsx2Api == "vulkan" && back.pcsx2Scale == 3 && w.empty());
     }
+    { // [display] frame_rate (src/host/frame_rate.cpp): 60 or 30, default 60
+        CHECK(parseSettings("").frameRate == 60);
+        std::vector<std::string> w;
+        const Settings p = parseSettings("[display]\nframe_rate = 30\n", &w);
+        CHECK(p.frameRate == 30 && w.empty());
+        const Settings bad = parseSettings("[display]\nframe_rate = 45\n", &w);
+        CHECK(bad.frameRate == 60 && w.size() == 1);
+        w.clear();
+        CHECK(parseSettings(formatSettings(p), &w).frameRate == 30 && w.empty());
+    }
     { // files
         namespace fs = std::filesystem;
         const fs::path dir = fs::temp_directory_path() / "cw_test_settings";

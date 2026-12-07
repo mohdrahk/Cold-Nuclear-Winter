@@ -1,0 +1,47 @@
+From 864e792731f9d93a7bc47da740aaa49be5799fa7 Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Wed, 25 Nov 2026 20:31:28 +0300
+Subject: [PATCH] Overlay sink: read the picture back without a log line per
+ frame
+
+LoadImageFromTexture prints an INFO line on every read, so every frame a
+menu was up logged one. rlReadTexturePixels reads the same pixels quietly.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ps2xRuntime/src/lib/ps2_runtime.cpp | 11 +++++++----
+ 1 file changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 9f540a1..56c351e 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -3171,18 +3171,21 @@ PS2Runtime::RunResult PS2Runtime::run(const RunOptions &options)
+         EndTextureMode();
+         if (drawn)
+         {
+-            Image image = LoadImageFromTexture(overlayTarget.texture);
+-            if (image.data && image.width == w && image.height == h && image.format == PIXELFORMAT_UNCOMPRESSED_R8G8B8A8)
++            // rlgl's read, not LoadImageFromTexture: that one logs a line for every frame read.
++            void *data = overlayTarget.texture.format == PIXELFORMAT_UNCOMPRESSED_R8G8B8A8
++                             ? rlReadTexturePixels(overlayTarget.texture.id, w, h, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8)
++                             : nullptr;
++            if (data)
+             {
+                 // OpenGL's rows start at the bottom.
+                 const size_t row = size_t(w) * 4u;
+                 overlayPixels.resize(row * size_t(h));
+                 for (int y = 0; y < h; ++y)
+-                    std::memcpy(overlayPixels.data() + size_t(y) * row, static_cast<const uint8_t *>(image.data) + size_t(h - 1 - y) * row, row);
++                    std::memcpy(overlayPixels.data() + size_t(y) * row, static_cast<const uint8_t *>(data) + size_t(h - 1 - y) * row, row);
+                 sink(overlayPixels.data(), w, h);
+                 overlaySent = true;
++                MemFree(data);
+             }
+-            UnloadImage(image);
+         }
+         else if (overlaySent)
+         {
+-- 
+2.54.0.windows.1
+

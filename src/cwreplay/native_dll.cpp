@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -37,10 +38,18 @@ extern "C"
         const char *ring;       // the scene ring's name
         int (*hidden)(void);    // non-zero while the game's own menus are open
         void (*log)(const char *line);
+        // Non-zero when the GS draws nothing under the native picture (the runtime's null GS):
+        // the picture then stays up with the last frame when no new ones come (loads), as the
+        // PS2 keeps showing its frame buffer, instead of stepping aside for the GS's.
+        int noGS;
     };
 
     __declspec(dllexport) int cwnative_open(const CwNativeConfig *config);
     __declspec(dllexport) void cwnative_close(void);
+    // The game window's overlays as a picture of its client area (RGBA, top row first, colour
+    // premultiplied by alpha), drawn over the native picture; nullptr when there are none. The
+    // pixels are copied. Call on one thread, between cwnative_open and cwnative_close.
+    __declspec(dllexport) void cwnative_overlay(const void *rgba, int width, int height);
 }
 
 namespace
@@ -54,6 +63,10 @@ namespace
         int width = 0, height = 0;
         std::atomic<bool> stop{false};
         std::thread thread;
+        std::mutex overlayMutex;
+        std::vector<uint8_t> overlay;
+        int overlayWidth = 0, overlayHeight = 0;
+        uint64_t overlaySerial = 0, overlayTaken = 0;
     };
     State *g_state = nullptr;
 
@@ -108,6 +121,19 @@ namespace
         return s.config.hidden && s.config.hidden() != 0;
     }
 
+    bool takeOverlay(void *context, std::vector<uint8_t> &rgba, int *width, int *height)
+    {
+        auto &s = *static_cast<State *>(context);
+        std::lock_guard<std::mutex> lock(s.overlayMutex);
+        if (s.overlaySerial == s.overlayTaken)
+            return false;
+        s.overlayTaken = s.overlaySerial;
+        rgba.swap(s.overlay);
+        *width = s.overlayWidth;
+        *height = s.overlayHeight;
+        return true;
+    }
+
     void log(void *context, const char *line)
     {
         say(*static_cast<State *>(context), line);
@@ -125,7 +151,7 @@ namespace
         GetClientRect(s.parent, &r);
         s.width = std::max<int>(1, r.right - r.left);
         s.height = std::max<int>(1, r.bottom - r.top);
-        s.child = CreateWindowExW(WS_EX_NOPARENTNOTIFY, wc.lpszClassName, L"", WS_CHILD | WS_CLIPSIBLINGS, 0, 0,
+        s.child = CreateWindowExW(WS_EX_NOPARENTNOTIFY, wc.lpszClassName, L"", WS_CHILD | WS_CLIPSIBLINGS | WS_DISABLED, 0, 0,
                                   s.width, s.height, s.parent, nullptr, wc.hInstance, nullptr);
         if (!s.child)
         {
@@ -146,6 +172,8 @@ namespace
         embed.place = place;
         embed.hidden = hidden;
         embed.log = log;
+        embed.holdLastFrame = s.config.noGS != 0;
+        embed.overlay = takeOverlay;
         say(s, "rendering at " + std::to_string(640 * scale) + "x" + std::to_string(448 * scale) + " into the game window");
         try
         {
@@ -171,6 +199,27 @@ extern "C" int cwnative_open(const CwNativeConfig *config)
     g_state->parent = static_cast<HWND>(config->parent);
     g_state->thread = std::thread([] { run(*g_state); });
     return 1;
+}
+
+extern "C" void cwnative_overlay(const void *rgba, int width, int height)
+{
+    if (!g_state)
+        return;
+    State &s = *g_state;
+    std::lock_guard<std::mutex> lock(s.overlayMutex);
+    if (rgba && width > 0 && height > 0)
+    {
+        const auto *p = static_cast<const uint8_t *>(rgba);
+        s.overlay.assign(p, p + 4ull * width * height);
+        s.overlayWidth = width;
+        s.overlayHeight = height;
+    }
+    else
+    {
+        s.overlay.clear();
+        s.overlayWidth = s.overlayHeight = 0;
+    }
+    ++s.overlaySerial;
 }
 
 extern "C" void cwnative_close(void)

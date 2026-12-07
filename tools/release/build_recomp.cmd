@@ -21,10 +21,14 @@ if not exist "%VCVARS%" (
     exit /b 1
 )
 call "%VCVARS%" >nul || exit /b 1
+rem toml11's std::source_location writes its header paths into the exe, and the build folder is
+rem under the user's profile, so the folder is trimmed from them (MSVC's /d1trimfile, read from
+rem CL). Ninja does not see CL, hence --clean-first.
+set CL=/d1trimfile:%OUT%\
 cmake -S "%SRC%" -B "%OUT%" -G Ninja -DCMAKE_BUILD_TYPE=Release ^
     -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl ^
     -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded ^
     -DPS2X_BUILD_RUNTIME=OFF -DPS2X_BUILD_ANALYZER=OFF -DPS2X_BUILD_TEST=OFF -DPS2X_BUILD_STUDIO=OFF ^
     -DLIBDWARF_CRT=MT -DPS2X_ENABLE_SCCACHE=OFF || exit /b 1
-cmake --build "%OUT%" --target ps2_recomp || exit /b 1
+cmake --build "%OUT%" --target ps2_recomp --clean-first || exit /b 1
 echo recompiler: %OUT%\ps2xRecomp\ps2_recomp.exe

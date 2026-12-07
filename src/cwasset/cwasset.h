@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -27,6 +28,10 @@ namespace cw::asset
         // Per material: the MatFX dual pass texture (rooms: a lightmap multiplied over the base,
         // srcBlend DESTCOLOR, dstBlend ZERO, on the second UV set), or "".
         std::vector<std::string> lightmaps;
+        // Per material: an additive MatFX dual pass (srcBlend and dstBlend rwBLENDONE) as its
+        // texture name, or "". CAR3's DustSphere (effect 6, the dual pass after a UV transform)
+        // adds its AmbientDust this way; the effect-4 room lightmaps above are not in it.
+        std::vector<std::string> additiveDuals;
         // Per material: the MatFX environment map texture ("" for none) and its coefficient
         // (Kim's suit in PRBR: Km_EM1 at 0.5).
         std::vector<std::string> envMaps;
@@ -100,6 +105,30 @@ namespace cw::asset
         int lightSet = -1; // version 4: index into CaptureFrame::lightSets, -1 without
         int ptank = -1;    // version 4: index into CaptureFrame::ptanks for a PTank atomic
         int vuLights = -1; // record 19: index into CaptureFrame::vuLights, -1 without
+        // Record 20: each material's RpMatFX base UV transform this frame, six floats a material
+        // (u' = a u + c v + e, v' = b u + d v + f: right.x, right.y, up.x, up.y, pos.x, pos.y),
+        // and whether the material has one. Empty when no material has one.
+        std::vector<float> uvTransforms;
+        std::vector<uint8_t> uvTransformOn;
+        // Record 23: the RpDMorph weights this frame, one per target of the geometry's
+        // Capture::morphs entry. Empty for an atomic that does not morph.
+        std::vector<float> morphWeights;
+    };
+
+    // Record 22: a geometry's RpDMorph delta targets (faces: lips and expressions). A vertex moves
+    // by the sum over targets of weight x delta.
+    struct CaptureMorph
+    {
+        uint32_t numVertices = 0;
+        struct Target
+        {
+            uint32_t flags = 0;              // 2 positions, 0x10 normals, 8 prelit, 4 texture coordinates
+            std::vector<uint32_t> vertices;  // the geometry vertex of each delta
+            std::vector<float> positions;    // 3 per delta, or empty
+            std::vector<float> normals;      // 3 per delta, or empty
+            std::vector<float> uvs;          // 2 per delta, or empty
+        };
+        std::vector<Target> targets;
     };
 
     // Version 4: a light of the world (RpLight). Types: 1 directional, 2 ambient, 0x80 point,
@@ -189,12 +218,24 @@ namespace cw::asset
             int32_t x = 0, y = 0, w = 0, h = 0;
         };
         std::vector<RasterDraw> rasterDraws;
+        // Record 21: the Bink frame on screen while a movie plays (the movie player writes it
+        // straight into the frame buffer at x, y), RGBA, shared between copies of the frame.
+        struct Movie
+        {
+            uint32_t width = 0, height = 0;
+            int32_t x = 0, y = 0;
+            std::shared_ptr<const std::vector<uint8_t>> rgba;
+        };
+        Movie movie;
     };
 
     struct Capture
     {
         std::vector<CaptureFrame> frames;              // in game-frame order
         std::map<uint32_t, CaptureGeometry> geometries; // by guest address
+        // Record 22, by guest address without the load count (an atomic's geometry & 0x01FFFFFF);
+        // written again when the address holds other targets.
+        std::map<uint32_t, CaptureMorph> morphs;
         std::map<uint32_t, std::vector<uint8_t>> rasters; // version 3: 0x100 bytes from each raster
         std::map<uint32_t, std::string> rasterNames;       // version 3: raster -> texture name
         std::vector<std::string> files;                    // version 4: .DFF files the game opened

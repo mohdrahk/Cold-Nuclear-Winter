@@ -1,0 +1,91 @@
+From 21827b2382ea1593d8d8c2ace4bd7dba45aa1ffd Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Fri, 27 Nov 2026 08:58:06 +0300
+Subject: [PATCH] Fast-forward: a host's own check in place of the silence
+ check
+
+setHostFastForwardCheck lets a host that knows when its game is loading
+decide when the scheduler skips real-time waits; run() installs it in
+place of the silence check. fast_loading defaults on again.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ps2xRuntime/include/runtime/ee_idle_loops.h |  4 ++++
+ ps2xRuntime/include/runtime/host_settings.h |  2 +-
+ ps2xRuntime/src/lib/Kernel/EeScheduler.cpp  | 15 +++++++++++++++
+ ps2xRuntime/src/lib/ps2_runtime.cpp         |  5 ++++-
+ 4 files changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/ps2xRuntime/include/runtime/ee_idle_loops.h b/ps2xRuntime/include/runtime/ee_idle_loops.h
+index 05e13af..ac2d04c 100644
+--- a/ps2xRuntime/include/runtime/ee_idle_loops.h
++++ b/ps2xRuntime/include/runtime/ee_idle_loops.h
+@@ -23,6 +23,10 @@ namespace ps2x
+     using FastForwardCheck = bool (*)();
+     void setFastForwardCheck(FastForwardCheck check);
+     FastForwardCheck fastForwardCheck();
++    // A host's own check (a game that knows when it is loading), set before run(): run() installs
++    // it in place of the runtime's silence check (fast_loading).
++    void setHostFastForwardCheck(FastForwardCheck check);
++    FastForwardCheck hostFastForwardCheck();
+ 
+     // While paused (the settings menu is open) the game thread stops between guest time
+     // slices, so the EE, the IOP and the sound stand still.
+diff --git a/ps2xRuntime/include/runtime/host_settings.h b/ps2xRuntime/include/runtime/host_settings.h
+index dec1935..28c5e2a 100644
+--- a/ps2xRuntime/include/runtime/host_settings.h
++++ b/ps2xRuntime/include/runtime/host_settings.h
+@@ -29,7 +29,7 @@ namespace ps2x
+         bool fxaa = false;           // FXAA on the frame before it is scaled to the window
+         bool hudSmoothing = true;    // the HUD's bilinear art interpolated per sample at 2x and 4x (no menu row)
+         bool gsThread = true;        // VIF1, VU1 and GS submission on a second thread
+-        bool fastLoading = false;    // run faster than real time while the game is silent and idle
++        bool fastLoading = true;     // fast-forward: the host's check (setHostFastForwardCheck), else while silent and idle
+         bool keepSpeed = true;       // COP0 Count runs: the game steps more when frames come late
+         float stickDeadzone = 0.12f;
+         bool vibration = true;       // the game's pad vibration on the host gamepad
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index 4de0b55..a582252 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -2762,6 +2762,21 @@ namespace ps2x
+         return g_fastForwardCheck.load(std::memory_order_acquire);
+     }
+ 
++    namespace
++    {
++        std::atomic<FastForwardCheck> g_hostFastForwardCheck{nullptr};
++    }
++
++    void setHostFastForwardCheck(FastForwardCheck check)
++    {
++        g_hostFastForwardCheck.store(check, std::memory_order_release);
++    }
++
++    FastForwardCheck hostFastForwardCheck()
++    {
++        return g_hostFastForwardCheck.load(std::memory_order_acquire);
++    }
++
+     namespace
+     {
+         std::atomic<bool> g_paused{false};
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 56c351e..76feaf7 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -2771,7 +2771,10 @@ namespace
+     void enableFastLoading(ps2x::iop::IopSubsystem *iop)
+     {
+         g_fastLoadingIop = iop;
+-        ps2x::setFastForwardCheck(iop ? &silentForHalfASecond : nullptr);
++        if (const ps2x::FastForwardCheck host = ps2x::hostFastForwardCheck())
++            ps2x::setFastForwardCheck(host);
++        else
++            ps2x::setFastForwardCheck(iop ? &silentForHalfASecond : nullptr);
+     }
+ 
+     // Time limit, periodic status lines and framebuffer dumps shared by the
+-- 
+2.54.0.windows.1
+

@@ -77,7 +77,18 @@ Copy-Item "$tc\x86_64-w64-mingw32\share" "$out\compiler\toolchain\x86_64-w64-min
 
 $recompHash = (Get-FileHash (Abs $Recomp) -Algorithm SHA256).Hash
 $cfgHash = (Get-FileHash (Join-Path $root "config\coldwinter.toml") -Algorithm SHA256).Hash
-@("recompiler_version=ps2_recomp-$recompHash", "config_version=$cfgHash") |
+# game.dll is built from more than the recompiler and the config: the runtime headers, src/game,
+# the VU tools and the export list in compiler/ too, and a release whose runtime changed a header
+# must not run an installed game.dll built against the old one. Their hash joins the recompiler
+# version (the host only compares the values), so an update that changes any of them rebuilds.
+$inputDir = (Resolve-Path "$out\compiler").Path
+$lines = Get-ChildItem "$inputDir\include", "$inputDir\src", "$inputDir\tools", "$inputDir\config" -Recurse -File |
+    ForEach-Object { $_.FullName.Substring($inputDir.Length + 1).Replace('\', '/') + " " + (Get-FileHash $_.FullName -Algorithm SHA256).Hash }
+$sorted = [string[]]$lines
+[Array]::Sort($sorted, [StringComparer]::Ordinal)
+$sha = [Security.Cryptography.SHA256]::Create()
+$inputsHash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($sorted -join "`n")))).Replace("-", "")
+@("recompiler_version=ps2_recomp-$recompHash-inputs-$inputsHash", "config_version=$cfgHash") |
     Set-Content "$out\compiler\stamp.txt" -Encoding ASCII
 # The version the updater compares against release tags: the one compiled into the exe
 # (CW_VERSION in src/host/updater.h), so VERSION.txt and --version cannot disagree.

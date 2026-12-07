@@ -167,6 +167,7 @@ namespace
 Settings parseSettings(const std::string &text, std::vector<std::string> *warnings)
 {
     Settings s;
+    int fileVersion = 0; // settings_version; files before 0.3 have none
     std::string currentSection = "";
 
     auto addWarning = [&](int lineNum, const std::string &msg) {
@@ -315,6 +316,19 @@ Settings parseSettings(const std::string &text, std::vector<std::string> *warnin
                     addWarning(lineNum, "invalid boolean value");
                 }
             }
+            else if (keySnake == "settings_version")
+            {
+                int val;
+                if (parseInt(valPart, val))
+                {
+                    fileVersion = val;
+                    applied = true;
+                }
+                else
+                {
+                    addWarning(lineNum, "invalid integer value");
+                }
+            }
             else if (keySnake == "fast_loading")
             {
                 bool val;
@@ -437,6 +451,19 @@ Settings parseSettings(const std::string &text, std::vector<std::string> *warnin
                 else
                     addWarning(lineNum, "invalid boolean value");
             }
+            else if (keySnake == "frame_rate")
+            {
+                int val;
+                if (!parseInt(valPart, val))
+                    addWarning(lineNum, "invalid integer value");
+                else if (val != 30 && val != 60)
+                    addWarning(lineNum, "value out of range");
+                else
+                {
+                    s.frameRate = val;
+                    applied = true;
+                }
+            }
             else if (keySnake == "pcsx2_scale")
             {
                 int val;
@@ -462,6 +489,11 @@ Settings parseSettings(const std::string &text, std::vector<std::string> *warnin
         }
     }
 
+    // Files from before 0.3 saved fast_loading = false as their default, for the old fast-forward
+    // of silent scenes (off since 0.1.1). 0.3's fast loading runs only while a level loads and is
+    // on by default, so those files get the new default rather than a choice nobody made.
+    if (fileVersion < 3)
+        s.fastLoading = Settings{}.fastLoading;
     return s;
 }
 
@@ -471,6 +503,7 @@ std::string formatSettings(const Settings &settings)
 
     // [general]
     oss << "[general]\n";
+    oss << "settings_version = " << kSettingsVersion << "\n";
     oss << "skip_intros = " << (settings.skipIntros ? "true" : "false") << "\n";
     oss << "pause_on_focus_loss = " << (settings.pauseOnFocusLoss ? "true" : "false") << "\n";
     oss << "check_for_updates = " << (settings.checkForUpdates ? "true" : "false") << "\n";
@@ -501,6 +534,7 @@ std::string formatSettings(const Settings &settings)
     oss << "pcsx2_api = \"" << settings.pcsx2Api << "\"\n";
     oss << "pcsx2_scale = " << settings.pcsx2Scale << "\n";
     oss << "native = " << (settings.native ? "true" : "false") << "\n";
+    oss << "frame_rate = " << settings.frameRate << "\n";
 
     return oss.str();
 }

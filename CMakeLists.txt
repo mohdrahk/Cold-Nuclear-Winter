@@ -122,7 +122,8 @@ if(EXISTS "${_rt}" AND EXISTS "${_iop}" AND _raylib)
     src/host/pad_script.cpp src/host/recorder.cpp src/host/rwa.cpp src/host/rw_watch.cpp
     src/host/scene_capture.cpp src/host/settings.cpp src/cwasset/scene_ring.cpp
     src/host/sif_log.cpp src/host/rw_world.cpp src/host/start_level.cpp src/host/trace.cpp src/host/update_logic.cpp
-    src/host/updater.cpp src/host/widescreen.cpp)
+    src/host/updater.cpp src/host/update_prompt.cpp src/host/widescreen.cpp
+    src/host/frame_rate.cpp src/host/load_speed.cpp)
   target_include_directories(coldwinter PRIVATE
     "${PS2RECOMP_DIR}/ps2xRuntime/include" "${PS2RECOMP_DIR}/ps2xIOP/include"
     "${PS2RECOMP_BUILD}/_deps/raylib-src/src")

@@ -1,0 +1,213 @@
+From 028561f694fa3ec232e4a0aadb6f14a0173cf6db Mon Sep 17 00:00:00 2001
+From: Fleet <fleet@localhost>
+Date: Wed, 25 Nov 2026 11:43:11 +0300
+Subject: [PATCH] GS: a null GS (renderer "none") for a host that draws the
+ game itself
+
+The PCSX2 backend without its DLL: it still follows the GIF stream for what the
+EE reads back (SIGNAL, FINISH, LABEL, transfer progress; VRAM and local-to-host
+reads give zeros, as with cw-gs.dll) and draws nothing. renderer = "none" in the
+host settings, or PS2X_GS_BACKEND=none, installs it; pcsx2_gs::active() is true
+for it too, so the window loop draws only the host's overlays, over black.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../include/runtime/gs/gs_pcsx2_backend.h     |  9 ++++-
+ ps2xRuntime/include/runtime/host_settings.h   |  3 +-
+ ps2xRuntime/src/lib/gs/gs_pcsx2_backend.cpp   | 34 +++++++++++++++++--
+ ps2xRuntime/src/lib/ps2_runtime.cpp           | 13 ++++++-
+ 4 files changed, 53 insertions(+), 6 deletions(-)
+
+diff --git a/ps2xRuntime/include/runtime/gs/gs_pcsx2_backend.h b/ps2xRuntime/include/runtime/gs/gs_pcsx2_backend.h
+index 8a021ea..abd3fff 100644
+--- a/ps2xRuntime/include/runtime/gs/gs_pcsx2_backend.h
++++ b/ps2xRuntime/include/runtime/gs/gs_pcsx2_backend.h
+@@ -13,12 +13,19 @@ struct GSRegisters;
+ // api: 1 DX11, 2 DX12, 3 Vulkan. scale: internal resolution multiplier, 1 to 4.
+ std::unique_ptr<GSRasterBackend> CreatePcsx2GSBackend(GSRegisters &registers, float scale, int api);
+ 
++// The null GS (renderer "none", or PS2X_GS_BACKEND=none): the PCSX2 backend without its DLL. It
++// follows the GIF stream for what the EE reads back (SIGNAL, FINISH, LABEL, transfer progress)
++// and draws nothing, for a host that draws the game from its own scene state. The game window
++// shows only the host's overlays, over black.
++std::unique_ptr<GSRasterBackend> CreateNullGSBackend(GSRegisters &registers);
++
+ namespace ps2x::pcsx2_gs
+ {
+     // True while cw-gs.dll's window covers the game's window: the present loop then skips the
+     // game picture (its OpenGL frame is hidden under the child window).
+     bool drawsWindow();
+-    // True while the PCSX2 backend is the GS backend, whether or not its window is hidden.
++    // True while the PCSX2 backend is the GS backend, whether or not its window is hidden, and
++    // while the null GS is: the game window then has no GS picture of its own to draw.
+     bool active();
+     // An overlay drawn by raylib (the F1 settings menu, the host's F10 overlay) opens or closes:
+     // the DLL's window is hidden while any is open, so the overlay shows (over a black picture).
+diff --git a/ps2xRuntime/include/runtime/host_settings.h b/ps2xRuntime/include/runtime/host_settings.h
+index b03096d..dec1935 100644
+--- a/ps2xRuntime/include/runtime/host_settings.h
++++ b/ps2xRuntime/include/runtime/host_settings.h
+@@ -19,7 +19,8 @@ namespace ps2x
+         bool smoothScaling = true; // bilinear filtering when the image is enlarged
+         int superSampling = 4;     // paraLLEl-GS SSAA: 1, 2, 4, 8 or 16
+         // GS renderer: "parallel" (paraLLEl-GS, Vulkan) or "pcsx2" (PCSX2's GS in cw-gs.dll, falls
+-        // back to paraLLEl-GS when the DLL is missing). PS2X_GS_BACKEND=pcsx2|cpu overrides it.
++        // back to paraLLEl-GS when the DLL is missing), or "none" (the null GS, for a host that
++        // draws the game itself). PS2X_GS_BACKEND=pcsx2|cpu|none overrides it.
+         std::string renderer = "parallel";
+         std::string pcsx2Api = "dx11"; // dx11, dx12 or vulkan
+         int pcsx2Scale = 2;            // PCSX2 internal resolution, 1 to 4 times the PS2's
+diff --git a/ps2xRuntime/src/lib/gs/gs_pcsx2_backend.cpp b/ps2xRuntime/src/lib/gs/gs_pcsx2_backend.cpp
+index dd8b2cd..1f3c65c 100644
+--- a/ps2xRuntime/src/lib/gs/gs_pcsx2_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_pcsx2_backend.cpp
+@@ -10,6 +10,10 @@
+ //
+ // What the DLL cannot do: give VRAM or a local-to-host transfer back to the EE. ReadVram,
+ // SnapshotVram and ConsumeLocalToHostBytes return zeros and count the calls (logged).
++//
++// The same class without the DLL is the null GS (CreateNullGSBackend, renderer "none"): it reads
++// the GIF stream to answer what the EE can see (SIGNAL, FINISH, LABEL, transfer progress) and
++// draws nothing, for a host that draws the game itself (Cold Winter's native renderer).
+ // SPDX-License-Identifier: GPL-3.0+
+ #include "runtime/gs/gs_pcsx2_backend.h"
+ #include "runtime/gs/gs_frontend.h"
+@@ -37,6 +41,7 @@ extern "C" void *GetWindowHandle(void); // raylib: the game window's HWND
+ namespace
+ {
+     std::atomic<bool> g_drawsWindow{false};
++    std::atomic<bool> g_null{false}; // the null GS is the backend: no GS picture anywhere
+     std::atomic<unsigned> g_hidden{0u}; // overlays open over the picture (bit mask)
+     std::atomic<void *> g_child{nullptr};
+     class Pcsx2Backend;
+@@ -97,6 +102,7 @@ namespace
+         SnapFn m_snap = nullptr;
+         CloseFn m_close = nullptr;
+         bool m_opened = false;
++        bool m_null = false; // no DLL: follow the registers, send nothing
+ 
+         mutable std::recursive_mutex m_mutex;
+         GSRegisters &priv;
+@@ -124,6 +130,8 @@ namespace
+ 
+         void put64(uint64_t v)
+         {
++            if (m_null)
++                return;
+             const size_t n = m_out.size();
+             m_out.resize(n + 8);
+             std::memcpy(&m_out[n], &v, 8);
+@@ -139,6 +147,8 @@ namespace
+         // count units of `unit` bytes from src, padded to a quadword.
+         void putUnits(const uint8_t *src, size_t count, size_t unit)
+         {
++            if (m_null)
++                return;
+             const size_t bytes = count * unit;
+             const size_t n = m_out.size();
+             m_out.resize(n + ((bytes + 15) & ~size_t(15)), 0);
+@@ -154,7 +164,7 @@ namespace
+ 
+         void flushOut()
+         {
+-            if (!m_out.empty())
++            if (!m_out.empty() && m_gif)
+                 m_gif(m_out.data(), unsigned(m_out.size() / 16));
+             m_out.clear();
+         }
+@@ -349,8 +359,14 @@ namespace
+         }
+ 
+     public:
+-        Pcsx2Backend(GSRegisters &registers, float scale, int api) : priv(registers)
++        Pcsx2Backend(GSRegisters &registers, float scale, int api, bool null = false) : priv(registers), m_null(null)
+         {
++            if (m_null)
++            {
++                g_null.store(true);
++                std::printf("[gs] no GS: the GIF stream is followed for SIGNAL, FINISH and transfers, nothing is drawn\n");
++                return;
++            }
+ #if defined(_WIN32)
+             char exe[MAX_PATH] = {};
+             GetModuleFileNameA(nullptr, exe, MAX_PATH);
+@@ -393,6 +409,8 @@ namespace
+ 
+         ~Pcsx2Backend() override
+         {
++            if (m_null)
++                g_null.store(false);
+             close();
+             g_backend.store(nullptr);
+         }
+@@ -476,6 +494,11 @@ namespace
+         PresentationFrame Present(const GSPresentationRequest &request) override
+         {
+             std::lock_guard<std::recursive_mutex> lock(m_mutex);
++            if (m_null)
++            {
++                ++m_frames;
++                return {};
++            }
+             auto *r = static_cast<uint8_t *>(m_regs());
+             // SMODE1 and SYNCV come from the BIOS (SetGsCrt), which the recompiled game never runs;
+             // without them PCSX2 takes the screen for a VESA mode. NTSC interlaced, as on the PS2.
+@@ -546,6 +569,11 @@ std::unique_ptr<GSRasterBackend> CreatePcsx2GSBackend(GSRegisters &registers, fl
+     return std::make_unique<Pcsx2Backend>(registers, scale, api);
+ }
+ 
++std::unique_ptr<GSRasterBackend> CreateNullGSBackend(GSRegisters &registers)
++{
++    return std::make_unique<Pcsx2Backend>(registers, 1.0f, 0, true);
++}
++
+ namespace ps2x::pcsx2_gs
+ {
+     void shutdown()
+@@ -561,7 +589,7 @@ namespace ps2x::pcsx2_gs
+ 
+     bool active()
+     {
+-        return g_drawsWindow.load(std::memory_order_relaxed);
++        return g_drawsWindow.load(std::memory_order_relaxed) || g_null.load(std::memory_order_relaxed);
+     }
+ 
+     void setOverlay(unsigned which, bool open)
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 4142646..7b4efb1 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -852,6 +852,14 @@ static bool wantsPcsx2GS()
+     return ps2x::hostSettings().renderer == "pcsx2";
+ }
+ 
++// renderer = "none" (set by a host that draws the game itself), or PS2X_GS_BACKEND=none.
++static bool wantsNoGS()
++{
++    if (const char *requested = std::getenv("PS2X_GS_BACKEND"); requested && *requested)
++        return std::string(requested) == "none";
++    return ps2x::hostSettings().renderer == "none";
++}
++
+ // After InitWindow: PCSX2's GS in cw-gs.dll draws inside the game window; if it cannot, one log
+ // line and paraLLEl-GS as usual.
+ static void installPcsx2GSBackend(GS &gs, PS2Memory &memory, bool gsThread)
+@@ -905,11 +913,14 @@ bool PS2Runtime::syncCoreSubsystems()
+     }
+ 
+     m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
++    const bool noGS = wantsNoGS();
++    if (noGS)
++        m_gs.setRasterBackend(CreateNullGSBackend(m_memory.gs()));
+ #ifdef PS2X_GS_PARALLEL
+     // PS2X_GS_BACKEND=cpu keeps the CPU rasterizer; without a usable Vulkan
+     // device the CPU rasterizer stays in place too. The PCSX2 GS needs the game window, so it
+     // is installed after InitWindow (installPcsx2GSBackend), with paraLLEl-GS as its fallback.
+-    if (const char *requested = std::getenv("PS2X_GS_BACKEND"); (!requested || std::string(requested) != "cpu") && !wantsPcsx2GS())
++    if (const char *requested = std::getenv("PS2X_GS_BACKEND"); (!requested || std::string(requested) != "cpu") && !wantsPcsx2GS() && !noGS)
+     {
+         try
+         {
+-- 
+2.54.0.windows.1
+

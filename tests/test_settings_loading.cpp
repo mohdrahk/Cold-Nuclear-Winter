@@ -33,9 +33,17 @@ int main()
     }
     { // parsed
         std::vector<std::string> w;
-        const Settings s = parseSettings("[general]\nfast_loading = false\n", &w);
+        const Settings s = parseSettings("[general]\nsettings_version = 3\nfast_loading = false\n", &w);
         CHECK(w.empty());
         CHECK(!s.fastLoading);
+    }
+    { // a file from 0.2 or older (no settings_version): its fast_loading = false was the old
+      // default for another feature, so the new default applies; the rest is kept
+        std::vector<std::string> w;
+        const Settings s = parseSettings("[general]\nskip_intros = true\nfast_loading = false\n", &w);
+        CHECK(w.empty());
+        CHECK(s.fastLoading);
+        CHECK(s.skipIntros);
     }
     { // a wrong value keeps the default and warns
         std::vector<std::string> w;

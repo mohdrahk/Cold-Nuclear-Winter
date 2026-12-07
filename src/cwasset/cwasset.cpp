@@ -180,6 +180,24 @@ namespace cw::asset
                                     if (const auto s = child(b, tex->body, tex->end, kString))
                                         dual = cstr(b, s->body, s->end);
                     g.lightmaps.push_back(dual);
+                    // DUALUVTRANSFORM (6): u32 6, then the UV transform (u32 5, no data) and the
+                    // dual pass (u32 4, srcBlend, dstBlend, hasTexture, the texture chunk), in
+                    // either order. Only the additive ones (rwBLENDONE to rwBLENDONE) are kept.
+                    std::string additiveDual;
+                    if (const auto ext = child(b, m.body, m.end, kExtension))
+                        if (const auto fx = child(b, ext->body, ext->end, 0x120))
+                            if (fx->end - fx->body >= 24 && b.u32(fx->body) == 6)
+                            {
+                                size_t at = fx->body + 4;
+                                if (b.u32(at) == 5)
+                                    at += 4;
+                                if (at + 16 <= fx->end && b.u32(at) == 4 && b.u32(at + 4) == 2 && b.u32(at + 8) == 2 &&
+                                    b.u32(at + 12))
+                                    if (const auto tex = child(b, at + 16, fx->end, kTexture))
+                                        if (const auto s = child(b, tex->body, tex->end, kString))
+                                            additiveDual = cstr(b, s->body, s->end);
+                            }
+                    g.additiveDuals.push_back(additiveDual);
                     // ENVMAP (2): u32 2, f32 coefficient, u32 frame buffer alpha, u32 hasTexture,
                     // then the texture chunk, at the same offsets as the dual pass.
                     std::string env;
@@ -707,6 +725,114 @@ namespace cw::asset
                 frame->vuLights.push_back(v);
                 if (!frame->atomics.empty() && frame->atomics.back().atomic == b.u32(p + 8))
                     frame->atomics.back().vuLights = static_cast<int>(frame->vuLights.size() - 1);
+            }
+            else if (kind == 20 && frame && size >= 8 && !frame->atomics.empty() &&
+                     frame->atomics.back().atomic == b.u32(p))
+            {
+                // Right after the atomic's record 3: its materials' MatFX base UV transforms.
+                CaptureAtomic &a = frame->atomics.back();
+                const uint32_t n = b.u32(p + 4);
+                for (uint32_t i = 0; i < n && 8 + 68 * (i + 1) <= size; ++i)
+                {
+                    const size_t at = p + 8 + 68 * i;
+                    float m[16];
+                    floats(at + 4, m, 16);
+                    a.uvTransformOn.push_back(b.u32(at) != 0u ? 1u : 0u);
+                    for (const int k : {0, 1, 4, 5, 12, 13})
+                        a.uvTransforms.push_back(m[k]);
+                }
+            }
+            else if (kind == 23 && frame && size >= 8 && !frame->atomics.empty() &&
+                     frame->atomics.back().atomic == b.u32(p))
+            {
+                // Right after the atomic's record 3: its morph weights.
+                CaptureAtomic &a = frame->atomics.back();
+                const uint32_t n = b.u32(p + 4);
+                for (uint32_t i = 0; i < n && 8 + 4 * (i + 1) <= size; ++i)
+                    a.morphWeights.push_back(b.f32(p + 8 + 4 * i));
+            }
+            else if (kind == 22 && size >= 12)
+            {
+                // By the plain guest address: the geometry's record 5 is rewritten (and re-keyed)
+                // as the game switches a face's lighting between passes, the targets are not.
+                const uint32_t key = b.u32(p);
+                CaptureMorph m;
+                m.numVertices = b.u32(p + 4);
+                const uint32_t n = b.u32(p + 8);
+                size_t q = p + 12;
+                const size_t end = p + size;
+                bool ok = true;
+                for (uint32_t t = 0; t < n && ok; ++t)
+                {
+                    if (q + 12 > end)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    CaptureMorph::Target target;
+                    target.flags = b.u32(q);
+                    const uint32_t runBytes = b.u32(q + 4), deltas = b.u32(q + 8);
+                    q += 12;
+                    const size_t runsAt = q;
+                    q += (runBytes + 3u) & ~3u;
+                    size_t need = 0;
+                    for (const uint32_t bit : {0x02u, 0x10u, 0x08u, 0x04u})
+                        if (target.flags & bit)
+                            need += static_cast<size_t>(deltas) * (bit == 0x08u ? 4u : bit == 0x04u ? 8u : 12u);
+                    if (q + need > end)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    uint32_t vertex = 0;
+                    for (uint32_t r = 0; r < runBytes; ++r)
+                    {
+                        const uint8_t run = b.p[runsAt + r];
+                        const uint32_t count = run & 0x7Fu;
+                        if (run & 0x80u)
+                            for (uint32_t i = 0; i < count; ++i)
+                                target.vertices.push_back(vertex + i);
+                        vertex += count;
+                    }
+                    if (target.vertices.size() != deltas)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    auto take = [&](std::vector<float> &dst, uint32_t per)
+                    {
+                        dst.resize(static_cast<size_t>(deltas) * per);
+                        for (size_t i = 0; i < dst.size(); ++i)
+                            dst[i] = b.f32(q + 4 * i);
+                        q += 4 * dst.size();
+                    };
+                    if (target.flags & 0x02u)
+                        take(target.positions, 3);
+                    if (target.flags & 0x10u)
+                        take(target.normals, 3);
+                    if (target.flags & 0x08u)
+                        q += 4ull * deltas; // prelit deltas: not applied
+                    if (target.flags & 0x04u)
+                        take(target.uvs, 2);
+                    m.targets.push_back(std::move(target));
+                }
+                if (ok)
+                    out.morphs[key] = std::move(m);
+            }
+            else if (kind == 21 && frame && size >= 24 && b.u64(p) == frame->frame)
+            {
+                const uint32_t w = b.u32(p + 8), h = b.u32(p + 12);
+                if (w > 0 && h > 0 && w <= 1024 && h <= 1024 && 24ull + 4ull * w * h <= size)
+                {
+                    frame->movie.width = w;
+                    frame->movie.height = h;
+                    frame->movie.x = static_cast<int32_t>(b.u32(p + 16));
+                    frame->movie.y = static_cast<int32_t>(b.u32(p + 20));
+                    auto px = std::make_shared<std::vector<uint8_t>>(b.p + p + 24, b.p + p + 24 + 4ull * w * h);
+                    for (size_t i = 3; i < px->size(); i += 4)
+                        (*px)[i] = 255u;
+                    frame->movie.rgba = std::move(px);
+                }
             }
             else if (kind == 16 && size >= 16)
                 pendingClear_ |= b.u32(p + 12);

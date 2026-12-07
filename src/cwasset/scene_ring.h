@@ -71,7 +71,7 @@ namespace cw::ring
 
     inline bool isAsset(uint32_t type)
     {
-        return type == 5 || type == 6 || type == 9 || type == 10 || type == 13 || type == 17;
+        return type == 5 || type == 6 || type == 9 || type == 10 || type == 13 || type == 17 || type == 22;
     }
 
     // A mapping of the ring; create on the game's side, open on the renderer's (scene_ring.cpp).

@@ -5,6 +5,8 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
+#include <vector>
 
 namespace cw::replay
 {
@@ -20,6 +22,14 @@ namespace cw::replay
         // settings menu, the F10 overlay).
         bool (*hidden)(void *context) = nullptr;
         void (*log)(void *context, const char *line) = nullptr;
+        // Nothing is under the native picture (the game runs the null GS): keep showing the last
+        // frame when no new ones come, rather than hiding after half a second.
+        bool holdLastFrame = false;
+        // The game window's overlays (the F1 menu, the F10 overlay, the FPS counter) as a picture
+        // to draw over everything: hands over the newest (RGBA, top row first, colour
+        // premultiplied by alpha; empty when there is none) and returns true when it changed
+        // since the last call. Called once per loop on the render thread.
+        bool (*overlay)(void *context, std::vector<uint8_t> &rgba, int *width, int *height) = nullptr;
     };
 }
 
