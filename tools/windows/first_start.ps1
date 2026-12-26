@@ -21,7 +21,8 @@ param(
     [string]$CompilerDir = "build\toolchain\llvm-mingw-20261020-ucrt-x86_64\bin",
     [string]$Recomp = "build\win\recomp\ps2xRecomp\ps2_recomp.exe",
     [string]$Python = "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe",
-    [string]$Ninja = "C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe",
+    # [string]$Ninja = "C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe",
+    [string]$Ninja = "",
     [int]$Jobs = 8,
     [int]$Batch = 64
 )
@@ -30,6 +31,9 @@ $ErrorActionPreference = "Stop"
 # config/, include/, src/game/ and tools/ mirror the repo's.
 $Base = $Base.TrimEnd('\')
 $root = if ($Base) { (Resolve-Path $Base).Path } else { (Resolve-Path "$PSScriptRoot\..\..").Path }
+# Resolve Ninja executable (bundled next to this script)
+$Ninja = Join-Path $PSScriptRoot "ninja.exe"
+if (-not (Test-Path $Ninja -PathType Leaf)) { throw "Ninja executable not found: $Ninja" }
 # The recompiler resolves the config's relative paths against its working directory; run from
 # the root so `config/coldwinter_functions.csv` is found even when the caller is elsewhere.
 Set-Location $root
@@ -88,12 +92,12 @@ $inc = @(
     (Join-Path $baseInclude "ps2xRuntime\src\lib"),
     (Join-Path $baseInclude "ps2xRuntime\src\lib\Kernel")
 ) | ForEach-Object { $_.TrimEnd('\') -replace '\\', '/' }
-$incFlags = ($inc | ForEach-Object { "-I$_" }) -join " "
+$incFlags = ($inc | ForEach-Object { '-I"' + $_ + '"'}) -join " "
 $objDir = Join-Path $out "obj"
 New-Item -ItemType Directory -Force $objDir | Out-Null
 $ninjaLines = @(
     'ninja_required_version = 1.5',
-    "cxx = $($clang -replace '\\','/')",
+    "cxx = `"$($clang -replace '\\','/')`"",
     "flags = -std=c++20 -O2 -w -march=x86-64-v2 $incFlags",
     'rule cc',
     '  command = $cxx $flags $extra -c $in -o $out',
@@ -157,7 +161,7 @@ if (Test-Path $manifest) {
     $vuInclude = (Join-Path $baseInclude "ps2xRuntime\src\lib\vu") -replace '\\', '/'
     foreach ($src in (Get-ChildItem $vuGen -Filter *.cpp)) {
         $ninjaLines += "build obj/vu_$($src.BaseName).obj: cc vu/$($src.Name)"
-        $ninjaLines += "  extra = -I$vuInclude -Ivu -ffp-contract=off"
+        $ninjaLines += "  extra = -I`"$vuInclude`" -Ivu -ffp-contract=off"
         $objects += "obj/vu_$($src.BaseName).obj"
     }
     Stage "VU programs compiled to C++"
